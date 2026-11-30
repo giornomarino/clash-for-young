@@ -162,6 +162,11 @@ pub fn generate(input: &GenInput) -> GenOutput {
     let mut rules: Vec<String> = vec![];
     let global = st.global_mode;
 
+    // 拦截 QUIC（UDP 443），强制浏览器和客户端回退到 TCP (HTTP/2)：
+    // 必须放在自定义规则和网站规则之前，否则为 X/YouTube 等站点选了指定地区后，
+    // DOMAIN-SUFFIX 会先命中并把 QUIC 流量送进节点的 UDP 转发，导致图片和视频加载缓慢。
+    rules.push("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT".into());
+
     // 校园网：学校订阅的数据库和出版社直连，用学校的 IP 认证下载全文
     let campus = campus_active(st);
 
@@ -227,8 +232,6 @@ pub fn generate(input: &GenInput) -> GenOutput {
         // （本地解析会把访问的网站暴露给本地 DNS，也会拖慢每个新连接）
         rules.push("GEOIP,CN,DIRECT,no-resolve".into());
     }
-    // 走代理的 QUIC（UDP 443）拦掉，浏览器会自动改用 TCP：很多节点转发 UDP 很慢
-    rules.push("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT".into());
     rules.push(format!("MATCH,{GROUP_DEFAULT}"));
 
     // ── 整体 ──
@@ -288,10 +291,13 @@ pub fn generate(input: &GenInput) -> GenOutput {
     let tun = map(vec![
         ("enable", Value::from(input.tun)),
         ("stack", s("mixed")),
+        // 默认 9000（巨型帧）在 macOS utun 上加载大图/视频流容易触发分片重传、拖慢速度，
+        // 显式设为标准以太网 MTU 1500
+        ("mtu", Value::from(1500)),
         ("auto-route", Value::from(true)),
         ("auto-detect-interface", Value::from(true)),
         ("strict-route", Value::from(false)),
-        ("dns-hijack", seq(vec!["any:53".into()])),
+        ("dns-hijack", seq(vec!["any:53".into(), "tcp://any:53".into()])),
     ]);
 
     // 所有节点都允许转发 UDP：很多订阅默认写 udp: false，但服务器其实支持。
@@ -426,7 +432,8 @@ proxies:
         let v: Value = serde_yaml::from_str(&out.yaml).unwrap();
         let rules: Vec<String> =
             v["rules"].as_sequence().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
-        assert_eq!(rules[0], "DOMAIN-KEYWORD,openai,DIRECT");
+        assert_eq!(rules[0], "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT");
+        assert_eq!(rules[1], "DOMAIN-KEYWORD,openai,DIRECT");
         assert!(rules.contains(&"DOMAIN-SUFFIX,discordapp.net,日本".to_string()));
         assert!(rules.contains(&"DOMAIN-SUFFIX,gstatic.com,香港 01".to_string()));
         assert!(rules.contains(&"DOMAIN-SUFFIX,netflix.com,默认地区".to_string()));
@@ -448,6 +455,14 @@ proxies:
         assert_eq!(v["proxy-groups"][0]["proxies"][0].as_str().unwrap(), "日本");
         assert!(!out.yaml.contains("GEOSITE"));
         assert_eq!(v["tun"]["enable"].as_bool(), Some(true));
+        assert_eq!(v["tun"]["mtu"].as_u64(), Some(1500));
+        let hijack: Vec<&str> = v["tun"]["dns-hijack"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap())
+            .collect();
+        assert_eq!(hijack, vec!["any:53", "tcp://any:53"]);
         assert_eq!(v["dns"]["enhanced-mode"].as_str(), Some("fake-ip"));
         // 增强模式接管 IPv6，防止 IPv6 / WebRTC 泄漏；DNS 不返回 IPv6 地址
         assert_eq!(v["ipv6"].as_bool(), Some(true));
