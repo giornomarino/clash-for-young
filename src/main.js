@@ -898,6 +898,30 @@ $("checkUpdateBtn").addEventListener("click", async () => {
   } catch (_) {}
 });
 
+// ───────── 网络诊断（唤醒 NetMedic） ─────────
+$("netmedicBtn").addEventListener("click", async () => {
+  const dlBtn = $("netmedicDownloadBtn");
+  const hint = $("netmedicHint");
+  try {
+    const opened = await call("open_netmedic");
+    if (opened) {
+      dlBtn.classList.add("hidden");
+      hint.classList.add("hidden");
+      toast(L("已打开 NetMedic", "Opened NetMedic"));
+    } else {
+      dlBtn.classList.remove("hidden");
+      hint.textContent = L("未检测到本机安装 NetMedic，请先下载安装后再点击打开。", "NetMedic wasn't found on this computer. Download and install it first.");
+      hint.classList.remove("hidden");
+      toast(L("未检测到 NetMedic", "NetMedic not found"));
+    }
+  } catch (_) {}
+});
+$("netmedicDownloadBtn").addEventListener("click", async () => {
+  try {
+    await call("open_netmedic_download");
+  } catch (_) {}
+});
+
 // ───────── 订阅自动更新间隔 ─────────
 $("subIntervalSelect").addEventListener("change", async (e) => {
   const hours = Number(e.target.value);

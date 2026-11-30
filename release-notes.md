@@ -1,11 +1,9 @@
-## 优化增强模式（TUN）加载速度 · Faster loading in Enhanced (TUN) mode
+## 设置页新增「网络诊断」· Network diagnostics with NetMedic
 
 **中文**
-- 修复：增强模式下访问 X (Twitter) 等网站时，图片和视频加载明显变慢的问题（将 QUIC / UDP 443 拦截规则提升至最高优先级，避免被站点规则绕过，无需手动修改浏览器设置）
-- 优化：增强模式虚拟网卡显式使用标准 MTU 1500，减少大体积图片和视频流的分片重传
-- 优化：补全 TCP DNS 劫持（`tcp://any:53`），同时保留其他 UDP 流量经代理转发以保护隐私
+- 设置页新增 **「网络诊断」** 入口：一键唤醒本地安装的 **NetMedic**，快速排查系统代理、虚拟网卡路由、DNS 与网络连通性问题。
+- 若本机尚未安装 NetMedic，会自动显示提示并提供一键跳转至下载页的按钮。
 
 **English**
-- Fixed: slow image and video loading on sites like X (Twitter) in Enhanced (TUN) mode (moved the QUIC / UDP 443 reject rule to the top so site/custom rules no longer bypass it—no browser flags needed)
-- Improved: explicitly set TUN MTU to 1500 to avoid jumbo-frame fragmentation stalls on high-throughput media streams
-- Improved: added TCP DNS hijacking (`tcp://any:53`) while keeping other UDP traffic proxied for privacy
+- Added **Network diagnostics** in Settings: launch **NetMedic** in one click to inspect system proxy, virtual NIC routes, DNS, and connectivity issues.
+- If NetMedic isn't installed yet, shows a helpful prompt with a direct button to its download page.

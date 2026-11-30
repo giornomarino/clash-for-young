@@ -110,6 +110,8 @@ fn main() {
             app::set_campus_mode,
             app::set_terminal_proxy,
             app::set_sub_update_hours,
+            app::open_netmedic,
+            app::open_netmedic_download,
             catrain::cat_spawn,
             catrain::cat_overlay_ready,
             catrain::cat_overlay_done,

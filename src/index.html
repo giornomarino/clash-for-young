@@ -201,6 +201,16 @@
 
     <input type="file" id="subFileInput" accept=".yaml,.yml,.txt,.conf,text/yaml,text/plain" multiple class="hidden" />
 
+    <details class="card fold" id="diagBox">
+      <summary><span class="fold-title" data-en="Network diagnostics">网络诊断</span><span class="muted small" data-en="Check proxy, routes &amp; DNS with NetMedic">使用 NetMedic 检查代理、路由与 DNS</span></summary>
+      <p class="muted small" data-en="Launch NetMedic to inspect system proxy, virtual NIC routes, DNS, and connectivity issues.">一键唤醒 NetMedic，快速排查系统代理、虚拟网卡路由、DNS 与网络连通性问题。</p>
+      <div class="row actions">
+        <button type="button" id="netmedicBtn" data-en="Open NetMedic">打开 NetMedic</button>
+        <button type="button" id="netmedicDownloadBtn" class="ghost hidden" data-en="Download NetMedic">前往下载 NetMedic</button>
+      </div>
+      <p id="netmedicHint" class="muted small hidden"></p>
+    </details>
+
     <details class="card adv fold" id="checkBox">
       <summary><span class="fold-title" data-en="Advanced: routing check">高级：分流检查</span></summary>
       <p class="muted small" data-en="Enter a URL to see which rule it actually matched and which node it used.">输入网址，看它实际命中了哪条规则、走了哪个节点。</p>

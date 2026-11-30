@@ -1230,6 +1230,73 @@ pub async fn on_startup(app: &AppState) {
     }
 }
 
+const NETMEDIC_BUNDLE_ID: &str = "com.wails.NetMedic";
+const NETMEDIC_DOWNLOAD_URL: &str = "https://github.com/giornomarino/netmedic/releases/latest";
+
+/// 唤醒本地安装的 NetMedic 进行网络诊断；返回 true 表示已拉起，false 表示未检测到安装
+#[tauri::command]
+pub fn open_netmedic() -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    {
+        for args in [vec!["-b", NETMEDIC_BUNDLE_ID], vec!["-a", "NetMedic"]] {
+            if let Ok(st) = std::process::Command::new("open").args(&args).status() {
+                if st.success() {
+                    return Ok(true);
+                }
+            }
+        }
+        return Ok(false);
+    }
+    #[cfg(windows)]
+    {
+        let mut cands: Vec<PathBuf> = vec![];
+        for var in ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"] {
+            if let Ok(base) = std::env::var(var) {
+                cands.push(PathBuf::from(&base).join("NetMedic").join("NetMedic.exe"));
+                cands.push(PathBuf::from(&base).join("Programs").join("NetMedic").join("NetMedic.exe"));
+            }
+        }
+        for p in cands {
+            if p.is_file() {
+                std::process::Command::new(&p)
+                    .spawn()
+                    .map_err(|e| tr!("无法启动 NetMedic：{e}", "Can't launch NetMedic: {e}"))?;
+                return Ok(true);
+            }
+        }
+        if std::process::Command::new("NetMedic.exe").spawn().is_ok() {
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        for bin in ["NetMedic", "netmedic"] {
+            if std::process::Command::new(bin).spawn().is_ok() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// 在系统默认浏览器打开 NetMedic 下载页
+#[tauri::command]
+pub fn open_netmedic_download() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let res = std::process::Command::new("open").arg(NETMEDIC_DOWNLOAD_URL).status();
+    #[cfg(windows)]
+    let res = std::process::Command::new("cmd").args(["/C", "start", "", NETMEDIC_DOWNLOAD_URL]).status();
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let res = std::process::Command::new("xdg-open").arg(NETMEDIC_DOWNLOAD_URL).status();
+
+    match res {
+        Ok(st) if st.success() => Ok(()),
+        Ok(_) => Err(tr!("无法打开浏览器。", "Can't open the browser.")),
+        Err(e) => Err(tr!("无法打开浏览器：{e}", "Can't open the browser: {e}")),
+    }
+}
+
 #[cfg(test)]
 mod e2e {
     //! 需要真实 mihomo（CFY_MIHOMO）、本地订阅服务（CFY_SUB_URL）。运行：cargo test -- --ignored
