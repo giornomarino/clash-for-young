@@ -898,28 +898,94 @@ $("checkUpdateBtn").addEventListener("click", async () => {
   } catch (_) {}
 });
 
-// ───────── 网络诊断（唤醒 NetMedic） ─────────
+// ───────── 网络诊断（唤醒 / 一键安装 NetMedic） ─────────
+let netmedicTimer = null;
+function fmtMB(bytes) {
+  return (bytes / (1024 * 1024)).toFixed(1);
+}
+async function pollNetmedicProgress() {
+  const hint = $("netmedicHint");
+  const prog = $("netmedicProgress");
+  const bar = $("netmedicProgressBar");
+  try {
+    const p = await invoke("netmedic_install_progress");
+    if (!p.installing) return;
+    prog.classList.remove("hidden");
+    hint.classList.remove("hidden");
+    if (p.stage === "checking") {
+      bar.style.width = "6%";
+      hint.textContent = L("正在获取 NetMedic 最新版本…", "Checking latest NetMedic release…");
+    } else if (p.stage === "downloading") {
+      const pct = p.total ? Math.min(100, Math.round((p.downloaded / p.total) * 100)) : 0;
+      bar.style.width = p.total ? `${Math.max(5, pct)}%` : "15%";
+      hint.textContent = p.total
+        ? L(`正在下载 NetMedic… ${pct}% (${fmtMB(p.downloaded)} / ${fmtMB(p.total)} MB)`, `Downloading NetMedic… ${pct}% (${fmtMB(p.downloaded)} / ${fmtMB(p.total)} MB)`)
+        : L(`正在下载 NetMedic… (${fmtMB(p.downloaded)} MB)`, `Downloading NetMedic… (${fmtMB(p.downloaded)} MB)`);
+    } else if (p.stage === "installing") {
+      bar.style.width = "100%";
+      hint.textContent = L("正在安装并启动 NetMedic…", "Installing and launching NetMedic…");
+    }
+  } catch (_) {}
+}
+
 $("netmedicBtn").addEventListener("click", async () => {
   const dlBtn = $("netmedicDownloadBtn");
   const hint = $("netmedicHint");
+  const prog = $("netmedicProgress");
   try {
     const opened = await call("open_netmedic");
     if (opened) {
       dlBtn.classList.add("hidden");
       hint.classList.add("hidden");
+      prog.classList.add("hidden");
       toast(L("已打开 NetMedic", "Opened NetMedic"));
     } else {
       dlBtn.classList.remove("hidden");
-      hint.textContent = L("未检测到本机安装 NetMedic，请先下载安装后再点击打开。", "NetMedic wasn't found on this computer. Download and install it first.");
+      hint.textContent = L("未检测到本机安装 NetMedic，点击下方按钮即可直接下载安装。", "NetMedic wasn't found on this computer. Click below to download and install it directly.");
       hint.classList.remove("hidden");
       toast(L("未检测到 NetMedic", "NetMedic not found"));
     }
   } catch (_) {}
 });
+
 $("netmedicDownloadBtn").addEventListener("click", async () => {
+  const openBtn = $("netmedicBtn");
+  const dlBtn = $("netmedicDownloadBtn");
+  const hint = $("netmedicHint");
+  const prog = $("netmedicProgress");
+  const bar = $("netmedicProgressBar");
+
+  openBtn.disabled = true;
+  dlBtn.disabled = true;
+  prog.classList.remove("hidden");
+  bar.style.width = "5%";
+  hint.classList.remove("hidden");
+  hint.textContent = L("正在获取 NetMedic 最新版本…", "Checking latest NetMedic release…");
+
+  if (netmedicTimer) clearInterval(netmedicTimer);
+  netmedicTimer = setInterval(pollNetmedicProgress, 400);
+
   try {
-    await call("open_netmedic_download");
-  } catch (_) {}
+    const opened = await call("install_netmedic", {}, { quiet: true });
+    prog.classList.add("hidden");
+    if (opened) {
+      dlBtn.classList.add("hidden");
+      hint.classList.add("hidden");
+      toast(L("已安装并打开 NetMedic", "NetMedic installed and opened"));
+    } else {
+      hint.textContent = L("已下载并打开安装包，请完成安装后点击「打开 NetMedic」。", "Installer downloaded and opened. Finish installing, then click Open NetMedic.");
+      toast(L("已下载 NetMedic 安装包", "NetMedic installer downloaded"));
+    }
+  } catch (e) {
+    prog.classList.add("hidden");
+    const msg = typeof e === "string" ? e : (e?.message || String(e));
+    hint.textContent = L(`下载安装失败：${msg}`, `Download/install failed: ${msg}`);
+    toast(L("NetMedic 下载安装失败", "Failed to install NetMedic"), true);
+  } finally {
+    if (netmedicTimer) { clearInterval(netmedicTimer); netmedicTimer = null; }
+    openBtn.disabled = false;
+    dlBtn.disabled = false;
+  }
 });
 
 // ───────── 订阅自动更新间隔 ─────────

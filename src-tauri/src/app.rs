@@ -1232,6 +1232,277 @@ pub async fn on_startup(app: &AppState) {
 
 const NETMEDIC_BUNDLE_ID: &str = "com.wails.NetMedic";
 const NETMEDIC_DOWNLOAD_URL: &str = "https://github.com/giornomarino/netmedic/releases/latest";
+const NETMEDIC_RELEASE_API: &str = "https://api.github.com/repos/giornomarino/netmedic/releases/latest";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetmedicProgress {
+    pub installing: bool,
+    pub stage: String,
+    pub downloaded: u64,
+    pub total: u64,
+}
+
+static NETMEDIC_INSTALLING: AtomicBool = AtomicBool::new(false);
+static NETMEDIC_DOWNLOADED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NETMEDIC_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NETMEDIC_STAGE: Mutex<&'static str> = Mutex::new("");
+
+/// 查询 NetMedic 一键下载安装进度
+#[tauri::command]
+pub fn netmedic_install_progress() -> NetmedicProgress {
+    NetmedicProgress {
+        installing: NETMEDIC_INSTALLING.load(Ordering::SeqCst),
+        stage: (*NETMEDIC_STAGE.lock().unwrap()).to_string(),
+        downloaded: NETMEDIC_DOWNLOADED.load(Ordering::SeqCst),
+        total: NETMEDIC_TOTAL.load(Ordering::SeqCst),
+    }
+}
+
+struct NetmedicInstallGuard;
+impl Drop for NetmedicInstallGuard {
+    fn drop(&mut self) {
+        NETMEDIC_INSTALLING.store(false, Ordering::SeqCst);
+        *NETMEDIC_STAGE.lock().unwrap() = "";
+    }
+}
+
+#[derive(Deserialize)]
+struct GhRelease {
+    assets: Vec<GhAsset>,
+}
+
+#[derive(Deserialize)]
+struct GhAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+fn pick_netmedic_asset(assets: &[GhAsset]) -> Option<(&str, &str)> {
+    #[cfg(windows)]
+    {
+        // 优先选择 NSIS 安装包，其次回退到便携版 NetMedic.exe
+        for a in assets {
+            let low = a.name.to_ascii_lowercase();
+            if low.ends_with(".exe") && (low.contains("setup") || low.contains("installer")) {
+                return Some((&a.name, &a.browser_download_url));
+            }
+        }
+        for a in assets {
+            if a.name.to_ascii_lowercase().ends_with(".exe") {
+                return Some((&a.name, &a.browser_download_url));
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // 优先选择 zip（可直接静默解压安装到 /Applications），其次 dmg
+        let mut dmg: Option<(&str, &str)> = None;
+        for a in assets {
+            let low = a.name.to_ascii_lowercase();
+            if !(low.contains("macos") || low.contains("darwin")) {
+                continue;
+            }
+            if low.ends_with(".zip") {
+                return Some((&a.name, &a.browser_download_url));
+            }
+            if dmg.is_none() && low.ends_with(".dmg") {
+                dmg = Some((&a.name, &a.browser_download_url));
+            }
+        }
+        dmg
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = assets;
+        None
+    }
+}
+
+/// 一键下载并安装当前平台对应的 NetMedic 安装包，无需跳转浏览器
+#[tauri::command]
+pub async fn install_netmedic(app: S<'_>) -> Result<bool, String> {
+    if NETMEDIC_INSTALLING.swap(true, Ordering::SeqCst) {
+        return Err(tr!("正在下载安装 NetMedic，请稍候。", "NetMedic installation is already in progress."));
+    }
+    let _guard = NetmedicInstallGuard;
+    NETMEDIC_DOWNLOADED.store(0, Ordering::SeqCst);
+    NETMEDIC_TOTAL.store(0, Ordering::SeqCst);
+    *NETMEDIC_STAGE.lock().unwrap() = "checking";
+
+    // 若当前已连接代理，优先走本机代理下载 GitHub Release
+    let proxy_port = if app.connected.load(Ordering::SeqCst) && app.core.is_running() {
+        Some(app.settings.lock().unwrap().mixed_port)
+    } else {
+        None
+    };
+
+    let mut builder = reqwest::Client::builder()
+        .user_agent("ClashForYoung-NetMedicInstaller")
+        .timeout(Duration::from_secs(180));
+    if let Some(port) = proxy_port {
+        if let Ok(proxy) = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")) {
+            builder = builder.proxy(proxy);
+        }
+    }
+    let client = builder
+        .build()
+        .map_err(|e| tr!("无法初始化下载器：{e}", "Failed to initialize downloader: {e}"))?;
+
+    let rel: GhRelease = client
+        .get(NETMEDIC_RELEASE_API)
+        .header("Accept", "application/vnd.github+json")
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|e| tr!("获取 NetMedic 版本信息失败：{e}", "Failed to check NetMedic release: {e}"))?
+        .error_for_status()
+        .map_err(|e| tr!("获取 NetMedic 版本信息失败：{e}", "Failed to check NetMedic release: {e}"))?
+        .json()
+        .await
+        .map_err(|e| tr!("解析 NetMedic 版本信息失败：{e}", "Failed to parse NetMedic release: {e}"))?;
+
+    let Some((asset_name, download_url)) = pick_netmedic_asset(&rel.assets) else {
+        return Err(tr!(
+            "未找到适配当前系统的 NetMedic 安装包。",
+            "No NetMedic installer found for this platform."
+        ));
+    };
+    let asset_name = asset_name.to_string();
+    let download_url = download_url.to_string();
+
+    *NETMEDIC_STAGE.lock().unwrap() = "downloading";
+    let mut resp = client
+        .get(&download_url)
+        .send()
+        .await
+        .map_err(|e| tr!("下载 NetMedic 失败：{e}", "Failed to download NetMedic: {e}"))?
+        .error_for_status()
+        .map_err(|e| tr!("下载 NetMedic 失败：{e}", "Failed to download NetMedic: {e}"))?;
+
+    NETMEDIC_TOTAL.store(resp.content_length().unwrap_or(0), Ordering::SeqCst);
+
+    let tmp_dir = std::env::temp_dir().join("cfy-netmedic-install");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir)
+        .map_err(|e| tr!("无法创建临时目录：{e}", "Failed to create temp directory: {e}"))?;
+    let file_path = tmp_dir.join(&asset_name);
+
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&file_path)
+            .map_err(|e| tr!("无法创建安装包文件：{e}", "Failed to create installer file: {e}"))?;
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| tr!("下载 NetMedic 中断：{e}", "Download interrupted: {e}"))?
+        {
+            f.write_all(&chunk)
+                .map_err(|e| tr!("写入安装包失败：{e}", "Failed to write installer: {e}"))?;
+            NETMEDIC_DOWNLOADED.fetch_add(chunk.len() as u64, Ordering::SeqCst);
+        }
+        f.flush()
+            .map_err(|e| tr!("保存安装包失败：{e}", "Failed to save installer: {e}"))?;
+    }
+
+    *NETMEDIC_STAGE.lock().unwrap() = "installing";
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        let low = asset_name.to_ascii_lowercase();
+        if low.contains("setup") || low.contains("installer") {
+            let st = std::process::Command::new(&file_path)
+                .arg("/S")
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .map_err(|e| tr!("运行 NetMedic 安装程序失败：{e}", "Failed to run NetMedic installer: {e}"))?;
+            if !st.success() {
+                return Err(tr!("NetMedic 安装未完成，请重试。", "NetMedic installation did not complete."));
+            }
+        } else {
+            // 回退：便携版 NetMedic.exe 复制到标准目录
+            let base = std::env::var("LOCALAPPDATA")
+                .map_err(|_| tr!("无法定位本地应用目录。", "Can't locate LOCALAPPDATA."))?;
+            let install_dir = PathBuf::from(base).join("Programs").join("NetMedic");
+            std::fs::create_dir_all(&install_dir)
+                .map_err(|e| tr!("无法创建安装目录：{e}", "Failed to create install directory: {e}"))?;
+            let target = install_dir.join("NetMedic.exe");
+            std::fs::copy(&file_path, &target)
+                .map_err(|e| tr!("安装 NetMedic 失败：{e}", "Failed to install NetMedic: {e}"))?;
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return open_netmedic();
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let low = asset_name.to_ascii_lowercase();
+        if low.ends_with(".zip") {
+            let extract_dir = tmp_dir.join("extracted");
+            std::fs::create_dir_all(&extract_dir)
+                .map_err(|e| tr!("无法创建解压目录：{e}", "Failed to create extract directory: {e}"))?;
+            let st = std::process::Command::new("ditto")
+                .args(["-xk"])
+                .arg(&file_path)
+                .arg(&extract_dir)
+                .status()
+                .map_err(|e| tr!("解压 NetMedic 失败：{e}", "Failed to extract NetMedic: {e}"))?;
+            if !st.success() {
+                return Err(tr!("解压 NetMedic 安装包失败。", "Failed to extract NetMedic archive."));
+            }
+            let src_app = extract_dir.join("NetMedic.app");
+            if !src_app.is_dir() {
+                return Err(tr!("安装包中未找到 NetMedic.app。", "NetMedic.app not found in archive."));
+            }
+
+            // 优先安装到 /Applications，若无写权限则回退到 ~/Applications
+            let mut target_dir = PathBuf::from("/Applications");
+            if std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .open(target_dir.join(".cfy_write_test"))
+                .and_then(|_| std::fs::remove_file(target_dir.join(".cfy_write_test")))
+                .is_err()
+            {
+                let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+                target_dir = PathBuf::from(home).join("Applications");
+                let _ = std::fs::create_dir_all(&target_dir);
+            }
+            let dst_app = target_dir.join("NetMedic.app");
+            if dst_app.exists() {
+                let _ = std::fs::remove_dir_all(&dst_app);
+            }
+            let st = std::process::Command::new("ditto")
+                .arg(&src_app)
+                .arg(&dst_app)
+                .status()
+                .map_err(|e| tr!("安装 NetMedic.app 失败：{e}", "Failed to install NetMedic.app: {e}"))?;
+            if !st.success() {
+                return Err(tr!("安装 NetMedic.app 失败。", "Failed to install NetMedic.app."));
+            }
+            let _ = std::process::Command::new("xattr")
+                .args(["-dr", "com.apple.quarantine"])
+                .arg(&dst_app)
+                .status();
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            let _ = std::process::Command::new("open").arg(&dst_app).status();
+            return Ok(true);
+        }
+        // .dmg 回退：直接挂载打开
+        let _ = std::process::Command::new("open").arg(&file_path).status();
+        return Ok(false);
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (file_path, tmp_dir);
+        Err(tr!("当前系统暂不支持一键安装 NetMedic。", "One-click NetMedic install is not supported on this platform."))
+    }
+}
 
 /// 唤醒本地安装的 NetMedic 进行网络诊断；返回 true 表示已拉起，false 表示未检测到安装
 #[tauri::command]
@@ -1249,7 +1520,34 @@ pub fn open_netmedic() -> Result<bool, String> {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
         let mut cands: Vec<PathBuf> = vec![];
+        for key in [
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\App Paths\NetMedic.exe",
+            r"HKLM\Software\Microsoft\Windows\CurrentVersion\App Paths\NetMedic.exe",
+        ] {
+            if let Ok(out) = std::process::Command::new("reg")
+                .args(["query", key, "/ve"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                if out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    for line in stdout.lines() {
+                        for marker in ["REG_SZ", "REG_EXPAND_SZ"] {
+                            if let Some((_, val)) = line.split_once(marker) {
+                                let trimmed = val.trim().trim_matches('"');
+                                if !trimmed.is_empty() {
+                                    cands.push(PathBuf::from(trimmed));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for var in ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"] {
             if let Ok(base) = std::env::var(var) {
                 cands.push(PathBuf::from(&base).join("NetMedic").join("NetMedic.exe"));

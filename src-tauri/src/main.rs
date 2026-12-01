@@ -112,6 +112,8 @@ fn main() {
             app::set_sub_update_hours,
             app::open_netmedic,
             app::open_netmedic_download,
+            app::install_netmedic,
+            app::netmedic_install_progress,
             catrain::cat_spawn,
             catrain::cat_overlay_ready,
             catrain::cat_overlay_done,
