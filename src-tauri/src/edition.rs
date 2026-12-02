@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 static OVERRIDE: AtomicU8 = AtomicU8::new(0);
 
 pub fn is_research() -> bool {
+    #[cfg(test)]
+    if YOUNG_DESKTOP_FIXTURE.get() { return false; }
     match OVERRIDE.load(Ordering::Relaxed) {
         1 => false,
         2 => true,
@@ -71,4 +73,24 @@ pub fn default_ports() -> (u16, u16) {
     } else {
         (7899, 9098)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static YOUNG_DESKTOP_FIXTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub struct YoungDesktopFixture(bool);
+
+#[cfg(test)]
+impl Drop for YoungDesktopFixture {
+    fn drop(&mut self) {
+        YOUNG_DESKTOP_FIXTURE.set(self.0);
+    }
+}
+
+#[cfg(test)]
+pub fn young_desktop_fixture() -> YoungDesktopFixture {
+    YoungDesktopFixture(YOUNG_DESKTOP_FIXTURE.replace(true))
 }

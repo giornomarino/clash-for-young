@@ -23,6 +23,8 @@ pub struct AppState {
     pub core: Arc<Core>,
     pub geo_resource_dir: Option<PathBuf>,
     pub connected: AtomicBool,
+    recovery_pending: AtomicBool,
+    pub picker: crate::picker::Picker,
     /// 修改类操作排队执行，避免两次写配置互相覆盖
     pub op: tokio::sync::Mutex<()>,
 }
@@ -88,6 +90,8 @@ impl AppState {
             core,
             geo_resource_dir,
             connected: AtomicBool::new(false),
+            recovery_pending: AtomicBool::new(false),
+            picker: Default::default(),
             op: tokio::sync::Mutex::new(()),
         };
         app.reparse();
@@ -168,6 +172,7 @@ impl AppState {
         let tmp = path.with_extension("yaml.tmp");
         std::fs::write(&tmp, out.yaml).map_err(|e| tr!("无法写入配置：{e}", "Can't write the config file: {e}"))?;
         std::fs::rename(&tmp, &path).map_err(|e| tr!("无法写入配置：{e}", "Can't write the config file: {e}"))?;
+        self.picker.set_plan(out.picks, crate::picker::classify(&parsed));
         Ok(out.fallbacks)
     }
 
@@ -177,6 +182,7 @@ impl AppState {
         let api = self.api();
         if self.core.is_running() {
             self.core.reload(&api).await?;
+            self.picker.kick();
             let _ = core::close_connections_for(&api, domains).await;
         }
         Ok(fallbacks)
@@ -204,7 +210,7 @@ impl AppState {
 
     async fn start_core(&self) -> Result<(), String> {
         if self.core.is_running() {
-            return Ok(());
+            return self.core.start(&self.api()).await;
         }
         if self.parsed.lock().unwrap().proxies.is_empty() {
             return Err(tr!("还没有添加订阅。", "No subscription added yet."));
@@ -214,13 +220,31 @@ impl AppState {
         // Mac 增强模式：用已授权的内核副本启动
         self.core.set_launch_binary(if self.tun_active() { tun::launch_binary() } else { None });
         self.write_config()?;
-        self.core.start(&self.api()).await
+        self.core.start(&self.api()).await?;
+        self.picker.restart();
+        Ok(())
     }
 
     pub async fn connect(&self) -> Result<(), String> {
-        self.start_core().await?;
+        if self.recovery_pending.load(Ordering::SeqCst) {
+            self.restore_proxy()?;
+        }
+        if let Err(error) = self.start_core().await {
+            if self.connected.load(Ordering::SeqCst) {
+                if let Err(restore) = self.restore_proxy() {
+                    return Err(format!("{error}\n{restore}"));
+                }
+            }
+            return Err(error);
+        }
         let port = self.settings.lock().unwrap().mixed_port;
-        sysproxy_ctl::enable(&self.dir, port)?;
+        if let Err(error) = sysproxy_ctl::enable(&self.dir, port) {
+            if let Err(restore) = self.restore_proxy() {
+                return Err(format!("{error}\n{restore}"));
+            }
+            self.core.stop();
+            return Err(error);
+        }
         self.connected.store(true, Ordering::SeqCst);
         if self.terminal_proxy_on() {
             if let Err(e) = crate::termproxy::enable(&self.dir, port) {
@@ -231,18 +255,48 @@ impl AppState {
         self.save_settings()
     }
 
-    /// 断开：恢复系统代理、停止内核。remember=false 用于退出软件
-    pub fn disconnect(&self, remember: bool) -> Result<(), String> {
+    fn restore_proxy(&self) -> Result<(), String> {
         let port = self.settings.lock().unwrap().mixed_port;
-        let was = self.connected.swap(false, Ordering::SeqCst);
-        let r = if was || sysproxy_ctl::is_on(port) { sysproxy_ctl::disable(&self.dir, port) } else { Ok(()) };
-        self.core.stop();
+        if let Err(error) = sysproxy_ctl::disable(&self.dir, port) {
+            self.recovery_pending.store(true, Ordering::SeqCst);
+            *self.core.last_error.lock().unwrap() = Some(error.clone());
+            return Err(error);
+        }
+        self.recovery_pending.store(false, Ordering::SeqCst);
+        self.connected.store(false, Ordering::SeqCst);
         let _ = crate::termproxy::disable(&self.dir);
+        Ok(())
+    }
+
+    /// 代理恢复成功后才关闭内核。恢复失败由后台继续尝试。
+    pub fn disconnect(&self, remember: bool) -> Result<(), String> {
         if remember {
             self.settings.lock().unwrap().was_connected = false;
+        }
+        if self.connected.load(Ordering::SeqCst) || self.recovery_pending.load(Ordering::SeqCst) {
+            self.restore_proxy()?;
+        }
+        self.core.stop();
+        if remember {
+            self.save_settings()?;
+        }
+        Ok(())
+    }
+
+    pub async fn supervise_core(&self) {
+        let Ok(_op) = self.op.try_lock() else { return };
+        if self.recovery_pending.load(Ordering::SeqCst) {
+            if self.restore_proxy().is_ok() {
+                self.core.stop();
+                let _ = self.save_settings();
+            }
+            return;
+        }
+        if self.core.supervise_once(&self.api()).await && self.connected.load(Ordering::SeqCst) {
+            self.settings.lock().unwrap().was_connected = false;
+            let _ = self.restore_proxy();
             let _ = self.save_settings();
         }
-        r
     }
 
     /// 科研版的终端代理是否打开
@@ -261,10 +315,11 @@ impl AppState {
             return self.write_config().map(|_| ());
         }
         let was_connected = self.connected.load(Ordering::SeqCst);
-        self.core.stop();
         if was_connected {
+            self.disconnect(false)?;
             self.connect().await
         } else {
+            self.core.stop();
             self.start_core().await
         }
     }
@@ -612,17 +667,16 @@ pub async fn set_default_target(app: S<'_>, target: String) -> Result<StateView,
     app.write_config()?;
     if app.core.is_running() {
         let api = app.api();
-        // 科研版：稳定线路的节点跟着默认地区变，要重新加载配置
-        if crate::edition::is_research() {
-            app.core.reload(&api).await?;
-        }
+        // 固定节点的策略组按实际使用生成，切换时也要加载新配置。
+        app.core.reload(&api).await?;
         let resolved = {
             let parsed = app.parsed.lock().unwrap();
-            configgen::resolve_target(&target, &parsed).ok().flatten()
+            configgen::route_target(&target, &parsed).ok().flatten()
         };
         if let Some(name) = resolved {
             core::select(&api, GROUP_DEFAULT, &name).await?;
         }
+        app.picker.kick();
         core::close_all_connections(&api).await;
     }
     Ok(state_view(&app))
@@ -1216,7 +1270,10 @@ pub async fn on_startup(app: &AppState) {
     let port = app.settings.lock().unwrap().mixed_port;
     // 上次被强制结束时留下的内核（会让增强模式断网）
     app.core.kill_leftovers();
-    sysproxy_ctl::recover_on_startup(&app.dir, port);
+    if let Err(error) = sysproxy_ctl::recover_on_startup(&app.dir, port) {
+        app.recovery_pending.store(true, Ordering::SeqCst);
+        *app.core.last_error.lock().unwrap() = Some(error);
+    }
     // 上次没来得及撤销的终端代理（崩溃、强制退出）
     let _ = crate::termproxy::disable(&app.dir);
     // 刚自动更新完：更新前是连着的，就自动连上（平时打开软件不会自动连接）
@@ -1230,375 +1287,117 @@ pub async fn on_startup(app: &AppState) {
     }
 }
 
-const NETMEDIC_BUNDLE_ID: &str = "com.wails.NetMedic";
-const NETMEDIC_DOWNLOAD_URL: &str = "https://github.com/giornomarino/netmedic/releases/latest";
-const NETMEDIC_RELEASE_API: &str = "https://api.github.com/repos/giornomarino/netmedic/releases/latest";
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NetmedicProgress {
-    pub installing: bool,
-    pub stage: String,
-    pub downloaded: u64,
-    pub total: u64,
-}
-
-static NETMEDIC_INSTALLING: AtomicBool = AtomicBool::new(false);
-static NETMEDIC_DOWNLOADED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static NETMEDIC_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static NETMEDIC_STAGE: Mutex<&'static str> = Mutex::new("");
-
-/// 查询 NetMedic 一键下载安装进度
-#[tauri::command]
-pub fn netmedic_install_progress() -> NetmedicProgress {
-    NetmedicProgress {
-        installing: NETMEDIC_INSTALLING.load(Ordering::SeqCst),
-        stage: (*NETMEDIC_STAGE.lock().unwrap()).to_string(),
-        downloaded: NETMEDIC_DOWNLOADED.load(Ordering::SeqCst),
-        total: NETMEDIC_TOTAL.load(Ordering::SeqCst),
-    }
-}
-
-struct NetmedicInstallGuard;
-impl Drop for NetmedicInstallGuard {
-    fn drop(&mut self) {
-        NETMEDIC_INSTALLING.store(false, Ordering::SeqCst);
-        *NETMEDIC_STAGE.lock().unwrap() = "";
-    }
-}
-
-#[derive(Deserialize)]
-struct GhRelease {
-    assets: Vec<GhAsset>,
-}
-
-#[derive(Deserialize)]
-struct GhAsset {
-    name: String,
-    browser_download_url: String,
-}
-
-fn pick_netmedic_asset(assets: &[GhAsset]) -> Option<(&str, &str)> {
-    #[cfg(windows)]
-    {
-        // 优先选择 NSIS 安装包，其次回退到便携版 NetMedic.exe
-        for a in assets {
-            let low = a.name.to_ascii_lowercase();
-            if low.ends_with(".exe") && (low.contains("setup") || low.contains("installer")) {
-                return Some((&a.name, &a.browser_download_url));
-            }
-        }
-        for a in assets {
-            if a.name.to_ascii_lowercase().ends_with(".exe") {
-                return Some((&a.name, &a.browser_download_url));
-            }
-        }
-        None
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // 优先选择 zip（可直接静默解压安装到 /Applications），其次 dmg
-        let mut dmg: Option<(&str, &str)> = None;
-        for a in assets {
-            let low = a.name.to_ascii_lowercase();
-            if !(low.contains("macos") || low.contains("darwin")) {
-                continue;
-            }
-            if low.ends_with(".zip") {
-                return Some((&a.name, &a.browser_download_url));
-            }
-            if dmg.is_none() && low.ends_with(".dmg") {
-                dmg = Some((&a.name, &a.browser_download_url));
-            }
-        }
-        dmg
-    }
-    #[cfg(not(any(target_os = "macos", windows)))]
-    {
-        let _ = assets;
-        None
-    }
-}
-
-/// 一键下载并安装当前平台对应的 NetMedic 安装包，无需跳转浏览器
-#[tauri::command]
-pub async fn install_netmedic(app: S<'_>) -> Result<bool, String> {
-    if NETMEDIC_INSTALLING.swap(true, Ordering::SeqCst) {
-        return Err(tr!("正在下载安装 NetMedic，请稍候。", "NetMedic installation is already in progress."));
-    }
-    let _guard = NetmedicInstallGuard;
-    NETMEDIC_DOWNLOADED.store(0, Ordering::SeqCst);
-    NETMEDIC_TOTAL.store(0, Ordering::SeqCst);
-    *NETMEDIC_STAGE.lock().unwrap() = "checking";
-
-    // 若当前已连接代理，优先走本机代理下载 GitHub Release
-    let proxy_port = if app.connected.load(Ordering::SeqCst) && app.core.is_running() {
-        Some(app.settings.lock().unwrap().mixed_port)
-    } else {
-        None
-    };
-
-    let mut builder = reqwest::Client::builder()
-        .user_agent("ClashForYoung-NetMedicInstaller")
-        .timeout(Duration::from_secs(180));
-    if let Some(port) = proxy_port {
-        if let Ok(proxy) = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")) {
-            builder = builder.proxy(proxy);
-        }
-    }
-    let client = builder
-        .build()
-        .map_err(|e| tr!("无法初始化下载器：{e}", "Failed to initialize downloader: {e}"))?;
-
-    let rel: GhRelease = client
-        .get(NETMEDIC_RELEASE_API)
-        .header("Accept", "application/vnd.github+json")
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await
-        .map_err(|e| tr!("获取 NetMedic 版本信息失败：{e}", "Failed to check NetMedic release: {e}"))?
-        .error_for_status()
-        .map_err(|e| tr!("获取 NetMedic 版本信息失败：{e}", "Failed to check NetMedic release: {e}"))?
-        .json()
-        .await
-        .map_err(|e| tr!("解析 NetMedic 版本信息失败：{e}", "Failed to parse NetMedic release: {e}"))?;
-
-    let Some((asset_name, download_url)) = pick_netmedic_asset(&rel.assets) else {
-        return Err(tr!(
-            "未找到适配当前系统的 NetMedic 安装包。",
-            "No NetMedic installer found for this platform."
-        ));
-    };
-    let asset_name = asset_name.to_string();
-    let download_url = download_url.to_string();
-
-    *NETMEDIC_STAGE.lock().unwrap() = "downloading";
-    let mut resp = client
-        .get(&download_url)
-        .send()
-        .await
-        .map_err(|e| tr!("下载 NetMedic 失败：{e}", "Failed to download NetMedic: {e}"))?
-        .error_for_status()
-        .map_err(|e| tr!("下载 NetMedic 失败：{e}", "Failed to download NetMedic: {e}"))?;
-
-    NETMEDIC_TOTAL.store(resp.content_length().unwrap_or(0), Ordering::SeqCst);
-
-    let tmp_dir = std::env::temp_dir().join("cfy-netmedic-install");
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    std::fs::create_dir_all(&tmp_dir)
-        .map_err(|e| tr!("无法创建临时目录：{e}", "Failed to create temp directory: {e}"))?;
-    let file_path = tmp_dir.join(&asset_name);
-
-    {
-        use std::io::Write;
-        let mut f = std::fs::File::create(&file_path)
-            .map_err(|e| tr!("无法创建安装包文件：{e}", "Failed to create installer file: {e}"))?;
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| tr!("下载 NetMedic 中断：{e}", "Download interrupted: {e}"))?
-        {
-            f.write_all(&chunk)
-                .map_err(|e| tr!("写入安装包失败：{e}", "Failed to write installer: {e}"))?;
-            NETMEDIC_DOWNLOADED.fetch_add(chunk.len() as u64, Ordering::SeqCst);
-        }
-        f.flush()
-            .map_err(|e| tr!("保存安装包失败：{e}", "Failed to save installer: {e}"))?;
-    }
-
-    *NETMEDIC_STAGE.lock().unwrap() = "installing";
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-        let low = asset_name.to_ascii_lowercase();
-        if low.contains("setup") || low.contains("installer") {
-            let st = std::process::Command::new(&file_path)
-                .arg("/S")
-                .creation_flags(CREATE_NO_WINDOW)
-                .status()
-                .map_err(|e| tr!("运行 NetMedic 安装程序失败：{e}", "Failed to run NetMedic installer: {e}"))?;
-            if !st.success() {
-                return Err(tr!("NetMedic 安装未完成，请重试。", "NetMedic installation did not complete."));
-            }
-        } else {
-            // 回退：便携版 NetMedic.exe 复制到标准目录
-            let base = std::env::var("LOCALAPPDATA")
-                .map_err(|_| tr!("无法定位本地应用目录。", "Can't locate LOCALAPPDATA."))?;
-            let install_dir = PathBuf::from(base).join("Programs").join("NetMedic");
-            std::fs::create_dir_all(&install_dir)
-                .map_err(|e| tr!("无法创建安装目录：{e}", "Failed to create install directory: {e}"))?;
-            let target = install_dir.join("NetMedic.exe");
-            std::fs::copy(&file_path, &target)
-                .map_err(|e| tr!("安装 NetMedic 失败：{e}", "Failed to install NetMedic: {e}"))?;
-        }
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        return open_netmedic();
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let low = asset_name.to_ascii_lowercase();
-        if low.ends_with(".zip") {
-            let extract_dir = tmp_dir.join("extracted");
-            std::fs::create_dir_all(&extract_dir)
-                .map_err(|e| tr!("无法创建解压目录：{e}", "Failed to create extract directory: {e}"))?;
-            let st = std::process::Command::new("ditto")
-                .args(["-xk"])
-                .arg(&file_path)
-                .arg(&extract_dir)
-                .status()
-                .map_err(|e| tr!("解压 NetMedic 失败：{e}", "Failed to extract NetMedic: {e}"))?;
-            if !st.success() {
-                return Err(tr!("解压 NetMedic 安装包失败。", "Failed to extract NetMedic archive."));
-            }
-            let src_app = extract_dir.join("NetMedic.app");
-            if !src_app.is_dir() {
-                return Err(tr!("安装包中未找到 NetMedic.app。", "NetMedic.app not found in archive."));
-            }
-
-            // 优先安装到 /Applications，若无写权限则回退到 ~/Applications
-            let mut target_dir = PathBuf::from("/Applications");
-            if std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .open(target_dir.join(".cfy_write_test"))
-                .and_then(|_| std::fs::remove_file(target_dir.join(".cfy_write_test")))
-                .is_err()
-            {
-                let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-                target_dir = PathBuf::from(home).join("Applications");
-                let _ = std::fs::create_dir_all(&target_dir);
-            }
-            let dst_app = target_dir.join("NetMedic.app");
-            if dst_app.exists() {
-                let _ = std::fs::remove_dir_all(&dst_app);
-            }
-            let st = std::process::Command::new("ditto")
-                .arg(&src_app)
-                .arg(&dst_app)
-                .status()
-                .map_err(|e| tr!("安装 NetMedic.app 失败：{e}", "Failed to install NetMedic.app: {e}"))?;
-            if !st.success() {
-                return Err(tr!("安装 NetMedic.app 失败。", "Failed to install NetMedic.app."));
-            }
-            let _ = std::process::Command::new("xattr")
-                .args(["-dr", "com.apple.quarantine"])
-                .arg(&dst_app)
-                .status();
-            let _ = std::fs::remove_dir_all(&tmp_dir);
-            let _ = std::process::Command::new("open").arg(&dst_app).status();
-            return Ok(true);
-        }
-        // .dmg 回退：直接挂载打开
-        let _ = std::process::Command::new("open").arg(&file_path).status();
-        return Ok(false);
-    }
-
-    #[cfg(not(any(target_os = "macos", windows)))]
-    {
-        let _ = (file_path, tmp_dir);
-        Err(tr!("当前系统暂不支持一键安装 NetMedic。", "One-click NetMedic install is not supported on this platform."))
-    }
-}
-
-/// 唤醒本地安装的 NetMedic 进行网络诊断；返回 true 表示已拉起，false 表示未检测到安装
-#[tauri::command]
-pub fn open_netmedic() -> Result<bool, String> {
-    #[cfg(target_os = "macos")]
-    {
-        for args in [vec!["-b", NETMEDIC_BUNDLE_ID], vec!["-a", "NetMedic"]] {
-            if let Ok(st) = std::process::Command::new("open").args(&args).status() {
-                if st.success() {
-                    return Ok(true);
-                }
-            }
-        }
-        return Ok(false);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-        let mut cands: Vec<PathBuf> = vec![];
-        for key in [
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\App Paths\NetMedic.exe",
-            r"HKLM\Software\Microsoft\Windows\CurrentVersion\App Paths\NetMedic.exe",
-        ] {
-            if let Ok(out) = std::process::Command::new("reg")
-                .args(["query", key, "/ve"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-            {
-                if out.status.success() {
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    for line in stdout.lines() {
-                        for marker in ["REG_SZ", "REG_EXPAND_SZ"] {
-                            if let Some((_, val)) = line.split_once(marker) {
-                                let trimmed = val.trim().trim_matches('"');
-                                if !trimmed.is_empty() {
-                                    cands.push(PathBuf::from(trimmed));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        for var in ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"] {
-            if let Ok(base) = std::env::var(var) {
-                cands.push(PathBuf::from(&base).join("NetMedic").join("NetMedic.exe"));
-                cands.push(PathBuf::from(&base).join("Programs").join("NetMedic").join("NetMedic.exe"));
-            }
-        }
-        for p in cands {
-            if p.is_file() {
-                std::process::Command::new(&p)
-                    .spawn()
-                    .map_err(|e| tr!("无法启动 NetMedic：{e}", "Can't launch NetMedic: {e}"))?;
-                return Ok(true);
-            }
-        }
-        if std::process::Command::new("NetMedic.exe").spawn().is_ok() {
-            return Ok(true);
-        }
-        return Ok(false);
-    }
-    #[cfg(not(any(target_os = "macos", windows)))]
-    {
-        for bin in ["NetMedic", "netmedic"] {
-            if std::process::Command::new(bin).spawn().is_ok() {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-}
-
-/// 在系统默认浏览器打开 NetMedic 下载页
-#[tauri::command]
-pub fn open_netmedic_download() -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    let res = std::process::Command::new("open").arg(NETMEDIC_DOWNLOAD_URL).status();
-    #[cfg(windows)]
-    let res = std::process::Command::new("cmd").args(["/C", "start", "", NETMEDIC_DOWNLOAD_URL]).status();
-    #[cfg(not(any(target_os = "macos", windows)))]
-    let res = std::process::Command::new("xdg-open").arg(NETMEDIC_DOWNLOAD_URL).status();
-
-    match res {
-        Ok(st) if st.success() => Ok(()),
-        Ok(_) => Err(tr!("无法打开浏览器。", "Can't open the browser.")),
-        Err(e) => Err(tr!("无法打开浏览器：{e}", "Can't open the browser: {e}")),
-    }
-}
-
 #[cfg(test)]
 mod e2e {
     //! 需要真实 mihomo（CFY_MIHOMO）、本地订阅服务（CFY_SUB_URL）。运行：cargo test -- --ignored
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires CFY_MIHOMO, CFY_GEO and an isolated localhost health-check URL"]
+    async fn geographic_failover_live() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let health_url = std::env::var("CFY_TEST_URL").expect("set CFY_TEST_URL");
+        let url = url::Url::parse(&health_url).unwrap();
+        assert_eq!(url.host_str(), Some("127.0.0.1"), "only use an isolated localhost health URL");
+        let geo = PathBuf::from(std::env::var("CFY_GEO").expect("set CFY_GEO"));
+        assert!(geo.join("GeoSite.dat").is_file() && geo.join("geoip.metadb").is_file());
+        let dir = std::env::temp_dir().join(format!("cfy-live-failover-{}-{}", std::process::id(), settings::now_ms()));
+        let app = AppState::new(dir.clone(), Some(geo));
+        struct Cleanup<'a>(&'a AppState, PathBuf);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                self.0.core.stop();
+                let _ = std::fs::remove_dir_all(&self.1);
+            }
+        }
+        let _cleanup = Cleanup(&app, dir);
+        let controller = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mixed = TcpListener::bind("127.0.0.1:0").unwrap();
+        {
+            let mut settings = app.settings.lock().unwrap();
+            settings.controller_port = controller.local_addr().unwrap().port();
+            settings.mixed_port = mixed.local_addr().unwrap().port();
+            settings.default_target = "node:JP 01".into();
+        }
+        drop((controller, mixed));
+
+        let names = ["JP 01", "JP 02", "US 01", "TW 01", "SG 01", "DE 01", "JP Beta"];
+        let running = Arc::new(AtomicBool::new(true));
+        struct EndServers(Arc<AtomicBool>);
+        impl Drop for EndServers {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _end_servers = EndServers(running.clone());
+        let mut states = vec![];
+        let mut yaml = String::from("proxies:\n");
+        for name in names {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            yaml.push_str(&format!("  - {{name: \"{name}\", type: http, server: 127.0.0.1, port: {port}}}\n"));
+            let healthy = Arc::new(AtomicBool::new(name != "JP 01"));
+            states.push(healthy.clone());
+            let running = running.clone();
+            std::thread::spawn(move || {
+                while running.load(Ordering::SeqCst) {
+                    let Ok((mut socket, _)) = listener.accept() else {
+                        std::thread::sleep(Duration::from_millis(3));
+                        continue;
+                    };
+                    if healthy.load(Ordering::SeqCst) {
+                        let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut stream = BufReader::new(&mut socket);
+                        let read_request = |stream: &mut BufReader<&mut std::net::TcpStream>| {
+                            let mut line = String::new();
+                            stream.read_line(&mut line).ok()?;
+                            let connect = line.starts_with("CONNECT ");
+                            loop {
+                                line.clear();
+                                if stream.read_line(&mut line).ok()? == 0 || line == "\r\n" {
+                                    break;
+                                }
+                            }
+                            Some(connect)
+                        };
+                        match read_request(&mut stream) {
+                            Some(true) => {
+                                if stream.get_mut().write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").is_err()
+                                    || read_request(&mut stream).is_none() {
+                                    continue;
+                                }
+                            }
+                            Some(false) => {}
+                            None => continue,
+                        }
+                        // Mihomo reports elapsed delay in whole milliseconds.
+                        std::thread::sleep(Duration::from_millis(10));
+                        let _ = socket.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+                    }
+                }
+            });
+        }
+
+        app.import_file_sub("local.yaml", &yaml).unwrap();
+        app.reparse();
+        app.start_core().await.unwrap();
+        let group = {
+            let parsed = app.parsed.lock().unwrap();
+            configgen::route_target("node:JP 01", &parsed).unwrap().unwrap()
+        };
+        for index in 1..names.len() {
+            if index > 1 {
+                states[index - 1].store(false, Ordering::SeqCst);
+                crate::picker::tick(&app).await;
+            }
+            crate::picker::tick(&app).await;
+            let proxies = check::api_get(&app.api(), "/proxies").await.unwrap();
+            assert_eq!(proxies["proxies"][&group]["now"].as_str(), Some(names[index]));
+        }
+    }
 
     async fn live_rules(app: &AppState) -> Vec<String> {
         let api = app.api();
@@ -1643,7 +1442,7 @@ mod e2e {
         app.start_core().await.unwrap();
         let api = app.api();
         let proxies = check::api_get(&api, "/proxies").await.unwrap();
-        assert_eq!(proxies["proxies"][configgen::GROUP_STABLE]["type"].as_str(), Some("URLTest"));
+        assert_eq!(proxies["proxies"][configgen::GROUP_STABLE]["type"].as_str(), Some("Selector"));
         let rules = live_rules(&app).await;
         assert!(rules.iter().any(|r| r == "DomainSuffix,scholar.google.com,稳定线路"), "{rules:?}");
         assert!(!rules.iter().any(|r| r.contains("sciencedirect.com")));
@@ -1779,7 +1578,8 @@ mod e2e {
         let pid_before = app.core.is_running();
         assert!(pid_before);
         std::process::Command::new("pkill").args(["-f", &dir.to_string_lossy()]).status().unwrap();
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        app.supervise_core().await;
         assert!(app.core.is_running(), "should auto restart");
 
         app.core.stop();

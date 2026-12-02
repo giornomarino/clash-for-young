@@ -10,6 +10,8 @@ mod check;
 mod configgen;
 mod core;
 mod mobile;
+mod netmedic;
+mod picker;
 mod settings;
 mod sites;
 mod subscription;
@@ -38,6 +40,17 @@ fn main() {
             a.manage(AppState::new(dir, geo));
             tray::setup(a.handle())?;
             updater::spawn_background(a.handle().clone());
+            let picker = a.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                crate::picker::run(&picker.state::<AppState>()).await;
+            });
+            let supervisor = a.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    supervisor.state::<AppState>().supervise_core().await;
+                }
+            });
             let handle = a.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let st = handle.state::<AppState>();
@@ -110,10 +123,10 @@ fn main() {
             app::set_campus_mode,
             app::set_terminal_proxy,
             app::set_sub_update_hours,
-            app::open_netmedic,
-            app::open_netmedic_download,
-            app::install_netmedic,
-            app::netmedic_install_progress,
+            netmedic::open_netmedic,
+            netmedic::open_netmedic_download,
+            netmedic::install_netmedic,
+            netmedic::netmedic_install_progress,
             catrain::cat_spawn,
             catrain::cat_overlay_ready,
             catrain::cat_overlay_done,
@@ -125,6 +138,17 @@ fn main() {
             #[cfg(target_os = "macos")]
             if let RunEvent::Reopen { .. } = event {
                 tray::show_window(handle);
+            }
+            if let RunEvent::ExitRequested { ref api, .. } = event {
+                if let Some(st) = handle.try_state::<AppState>() {
+                    match st.op.try_lock() {
+                        Ok(_op) if st.disconnect(false).is_ok() => {}
+                        _ => {
+                            api.prevent_exit();
+                            tray::show_window(handle);
+                        }
+                    }
+                }
             }
             // 退出时恢复系统代理并关闭内核，避免断网
             if let RunEvent::Exit = event {

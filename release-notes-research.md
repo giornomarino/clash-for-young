@@ -1,9 +1,11 @@
-## 首页启动按钮提示优化 · Home start button hint
+## 节点故障切换升级与 NetMedic 签名校验 · Smart failover & signed NetMedic install
 
 **中文**
-- 首页未连接状态下的小猫开关图标新增**半透明电源提示图案**，采用柔和的透明度呼吸动效，让首次使用的用户一眼就能看懂点击小猫即可开启代理。
-- 鼠标悬停时图标稳定高亮提示，连接后自动隐藏，不影响醒来的小猫与彩蛋展示。
+- 升级节点健康探测与自动故障切换策略：当前出口不可用时优先切换至同国家/地区的常规节点，再按美国、日本、台湾、新加坡、其他地区依次兜底，自动避开实验性/测试节点。
+- 一键安装 NetMedic 新增严格的下载地址限制与 **Ed25519 发布签名校验**，大幅提升下载安装安全性。
+- 强化内核崩溃重启预算控制、系统代理恢复与配置生成稳定性，并新增跨平台自动化测试流程。
 
 **English**
-- Added a **translucent power hint icon** with a gentle breathing fade animation over the sleeping cat button when disconnected, making it immediately obvious where to click to start the proxy.
-- Stays steadily highlighted on hover and fades out automatically once connected.
+- Upgraded node health checks and automatic failover: prefers healthy standard nodes in the same country/region, then falls back in US → JP → TW → SG → Other order while avoiding experimental/beta nodes.
+- Added strict URL validation and **Ed25519 release signature verification** for one-click NetMedic installation.
+- Improved core restart budgeting, system proxy handling, config generation reliability, and added automated cross-platform tests.

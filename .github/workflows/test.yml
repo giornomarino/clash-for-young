@@ -1,0 +1,39 @@
+name: Test
+on:
+  pull_request:
+  push:
+    branches: ["**"]
+permissions:
+  contents: read
+jobs:
+  desktop:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+        edition: [young, research]
+    env:
+      CFY_EDITION: ${{ matrix.edition }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+      - run: node --check src/main.js
+      - run: node scripts/fetch-deps.mjs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Check actual Mihomo failover with loopback test nodes
+        if: runner.os == 'macOS'
+        run: |
+          target="$(rustc -vV | awk '/^host: / { print $2 }')"
+          export CFY_MIHOMO="$PWD/src-tauri/binaries/mihomo-$target"
+          export CFY_GEO="$PWD/src-tauri/resources/geo"
+          export CFY_TEST_URL=http://127.0.0.1/health
+          cargo test --locked --manifest-path src-tauri/Cargo.toml geographic_failover_live -- --ignored

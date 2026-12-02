@@ -3,6 +3,7 @@
 use crate::settings::{CustomRule, Settings};
 use crate::sites::Site;
 use crate::subscription::Parsed;
+use std::collections::HashMap;
 use serde_yaml::{Mapping, Value};
 
 pub const GROUP_DEFAULT: &str = "默认地区";
@@ -12,6 +13,10 @@ pub const GROUP_FASTEST: &str = "自动选择";
 pub const GROUP_STABLE: &str = "稳定线路";
 /// 稳定线路换节点的门槛：别的节点要快这么多毫秒才换，实际上等于不换
 const STABLE_TOLERANCE: u64 = 3000;
+pub const LEVEL_PENALTY_MS: u64 = 200;
+pub fn test_url() -> String {
+    std::env::var("CFY_TEST_URL").ok().filter(|url| !url.is_empty()).unwrap_or_else(|| TEST_URL.into())
+}
 const TEST_URL: &str = "https://www.gstatic.com/generate_204";
 
 /// 内网地址：始终直连
@@ -32,6 +37,26 @@ pub struct GenOutput {
     pub yaml: String,
     /// 走向已不存在（比如订阅更新后节点没了），改走默认地区的条目
     pub fallbacks: Vec<String>,
+    pub picks: Vec<PickGroup>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PickGroup {
+    pub name: String,
+    /// 组内节点，级别低的排前面（内核刚启动、还没测速时用第一个）
+    pub nodes: Vec<String>,
+    /// 节点名 → 级别（只有 1、2 级；没写的是 0 级）
+    pub levels: HashMap<String, u8>,
+    /// 换节点的门槛（毫秒）
+    pub tolerance: u64,
+    /// 有规则直接指向这个分组（默认地区选了它的情况在运行时另外判断）
+    pub used: bool,
+}
+
+impl PickGroup {
+    pub fn level(&self, node: &str) -> u8 {
+        self.levels.get(node).copied().unwrap_or(0)
+    }
 }
 
 /// 把界面里的走向翻译成配置里的名字。None 表示“跟随默认”，不用写规则。
@@ -64,6 +89,22 @@ pub fn resolve_target(target: &str, parsed: &Parsed) -> Result<Option<String>, (
         }
     };
     Ok(Some(name))
+}
+
+pub fn route_target(target: &str, parsed: &Parsed) -> Result<Option<String>, ()> {
+    resolve_target(target, parsed).map(|resolved| resolved.map(|name| {
+        if target.trim().starts_with("node:") { node_group_name(&name, parsed) } else { name }
+    }))
+}
+
+pub(crate) fn node_group_name(node: &str, parsed: &Parsed) -> String {
+    let mut group = format!("CFY·节点·{}", urlencoding::encode(node));
+    while parsed.proxies.iter().any(|p| p.get("name").and_then(Value::as_str) == Some(group.as_str()))
+        || parsed.regions.iter().any(|r| r.name == group)
+    {
+        group.push('~');
+    }
+    group
 }
 
 fn s(v: &str) -> Value {
@@ -119,11 +160,13 @@ pub fn generate(input: &GenInput) -> GenOutput {
     let all_nodes = parsed.node_names();
     let region_names: Vec<String> = parsed.regions.iter().map(|r| r.name.clone()).collect();
 
-    // ── 策略组 ──
+    let classes = crate::picker::classify(parsed);
+    let mut candidates: Vec<String> = all_nodes.clone();
+    candidates.sort_by_key(|name| crate::picker::is_experimental(&classes, name));
+    let mut picks: Vec<PickGroup> = vec![];
     let mut groups: Vec<Value> = vec![];
 
-    // 默认地区：首页下拉框。选中的放第一个，内核启动时就选它。
-    let default_name = match resolve_target(&st.default_target, parsed) {
+    let default_name = match route_target(&st.default_target, parsed) {
         Ok(Some(n)) if n != GROUP_DEFAULT => n,
         Ok(_) => GROUP_FASTEST.to_string(),
         Err(()) => {
@@ -134,28 +177,45 @@ pub fn generate(input: &GenInput) -> GenOutput {
     let mut default_members = vec![GROUP_FASTEST.to_string()];
     default_members.extend(region_names.iter().cloned());
     default_members.push("DIRECT".into());
-    default_members.extend(all_nodes.iter().cloned());
-    default_members.retain(|x| x != &default_name);
-    default_members.insert(0, default_name);
-    groups.push(map(vec![("name", s(GROUP_DEFAULT)), ("type", s("select")), ("proxies", seq(default_members))]));
+    default_members.retain(|name| name != &default_name);
+    default_members.insert(0, default_name.clone());
+    groups.push(select_group(GROUP_DEFAULT, &default_members));
 
-    let url_test = |name: &str, nodes: Vec<String>| {
-        map(vec![
-            ("name", s(name)),
-            ("type", s("url-test")),
-            ("proxies", seq(nodes)),
-            ("url", s(TEST_URL)),
-            ("interval", Value::from(300)),
-            ("tolerance", Value::from(50)),
-            ("lazy", Value::from(true)),
-        ])
-    };
-    groups.push(url_test(GROUP_FASTEST, all_nodes.clone()));
-    if crate::edition::is_research() {
-        groups.push(stable_group(&stable_nodes(st, parsed)));
+    let explicit_targets = std::iter::once(st.default_target.as_str())
+        .chain(st.custom_rules.iter().map(|rule| rule.target.as_str()))
+        .chain(input.sites.iter().map(|site| crate::sites::choice_of(st, site)));
+    let mut explicit = std::collections::BTreeMap::new();
+    for target in explicit_targets {
+        if let Some(node) = target.trim().strip_prefix("node:").filter(|node| all_nodes.iter().any(|n| n == node)) {
+            explicit.insert(node_group_name(node, parsed), node.to_string());
+        }
     }
-    for r in &parsed.regions {
-        groups.push(url_test(&r.name, r.nodes.clone()));
+    let mut policy = |name: &str, mut primary: Vec<String>, tolerance: u64| {
+        primary.sort_by_key(|node| crate::picker::is_experimental(&classes, node));
+        let pick = if let Some(existing) = picks.iter_mut().find(|p| p.name == name) {
+            existing.nodes.sort_by_key(|node| crate::picker::is_experimental(&classes, node));
+            existing
+        } else {
+            picks.push(PickGroup { name: name.into(), nodes: primary, tolerance, ..Default::default() });
+            picks.last_mut().unwrap()
+        };
+        // 如果首选分组只有实验节点，初始出口也尽量先用常规节点。
+        let mut members = pick.nodes.clone();
+        members.extend(candidates.iter().filter(|node| !pick.nodes.contains(node)).cloned());
+        if tolerance != u64::MAX {
+            members.sort_by_key(|node| crate::picker::is_experimental(&classes, node));
+        }
+        groups.push(select_group(name, &members));
+    };
+    policy(GROUP_FASTEST, all_nodes.clone(), 50);
+    if crate::edition::is_research() {
+        policy(GROUP_STABLE, stable_nodes(st, parsed), STABLE_TOLERANCE);
+    }
+    for region in &parsed.regions {
+        policy(&region.name, region.nodes.clone(), 50);
+    }
+    for (group, node) in explicit {
+        policy(&group, vec![node], u64::MAX);
     }
 
     // ── 规则 ──
@@ -174,7 +234,7 @@ pub fn generate(input: &GenInput) -> GenOutput {
     if !global {
         // 1. 自定义规则（用户排好的顺序）
         for r in &st.custom_rules {
-            match resolve_target(&r.target, parsed) {
+            match route_target(&r.target, parsed) {
                 Ok(Some(t)) => rules.extend(rule_line(r, &t)),
                 Ok(None) => rules.extend(rule_line(r, GROUP_DEFAULT)),
                 Err(()) => {
@@ -202,7 +262,7 @@ pub fn generate(input: &GenInput) -> GenOutput {
             if choice.is_empty() {
                 continue;
             }
-            let t = match resolve_target(choice, parsed) {
+            let t = match route_target(choice, parsed) {
                 Ok(Some(t)) => t,
                 Ok(None) => continue,
                 Err(()) => {
@@ -233,6 +293,9 @@ pub fn generate(input: &GenInput) -> GenOutput {
         rules.push("GEOIP,CN,DIRECT,no-resolve".into());
     }
     rules.push(format!("MATCH,{GROUP_DEFAULT}"));
+    for pick in &mut picks {
+        pick.used = rules.iter().any(|rule| rule.split(',').skip(1).any(|part| part == pick.name));
+    }
 
     // ── 整体 ──
     // DNS：
@@ -308,6 +371,7 @@ pub fn generate(input: &GenInput) -> GenOutput {
         .iter()
         .cloned()
         .map(|mut p| {
+            p.remove("experimental");
             p.insert(s("udp"), Value::from(true));
             Value::Mapping(p)
         })
@@ -341,7 +405,11 @@ pub fn generate(input: &GenInput) -> GenOutput {
         crate::edition::name(),
         serde_yaml::to_string(&root).unwrap_or_default()
     );
-    GenOutput { yaml, fallbacks }
+    GenOutput { yaml, fallbacks, picks }
+}
+
+fn select_group(name: &str, nodes: &[String]) -> Value {
+    map(vec![("name", s(name)), ("type", s("select")), ("proxies", seq(nodes.to_vec()))])
 }
 
 /// 校园网直连是否生效（只有科研版有这个开关）
@@ -365,18 +433,6 @@ pub fn stable_nodes(st: &Settings, parsed: &Parsed) -> Vec<String> {
         }
     }
     all
-}
-
-pub fn stable_group(nodes: &[String]) -> Value {
-    map(vec![
-        ("name", s(GROUP_STABLE)),
-        ("type", s("url-test")),
-        ("proxies", seq(nodes.to_vec())),
-        ("url", s(TEST_URL)),
-        ("interval", Value::from(600)),
-        ("tolerance", Value::from(STABLE_TOLERANCE)),
-        ("lazy", Value::from(false)),
-    ])
 }
 
 pub fn display_target(t: &str) -> String {
@@ -421,6 +477,7 @@ proxies:
 
     #[test]
     fn rules_order_and_targets() {
+        let _fixture = crate::edition::young_desktop_fixture();
         let parsed = sample();
         let mut st = Settings::default();
         st.site_choices.insert("discord".into(), "region:日本".into());
@@ -435,18 +492,24 @@ proxies:
         assert_eq!(rules[0], "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT");
         assert_eq!(rules[1], "DOMAIN-KEYWORD,openai,DIRECT");
         assert!(rules.contains(&"DOMAIN-SUFFIX,discordapp.net,日本".to_string()));
-        assert!(rules.contains(&"DOMAIN-SUFFIX,gstatic.com,香港 01".to_string()));
+        assert!(rules.contains(&format!("DOMAIN-SUFFIX,gstatic.com,{}", node_group_name("香港 01", &parsed))));
         assert!(rules.contains(&"DOMAIN-SUFFIX,netflix.com,默认地区".to_string()));
         assert_eq!(rules.last().unwrap(), "MATCH,默认地区");
         assert!(out.fallbacks.contains(&"Netflix".to_string()));
         let groups = v["proxy-groups"].as_sequence().unwrap();
         let names: Vec<&str> = groups.iter().map(|g| g["name"].as_str().unwrap()).collect();
-        assert_eq!(names, vec!["默认地区", "自动选择", "香港", "日本", "其他"]);
+        let fixed = node_group_name("香港 01", &parsed);
+        assert_eq!(names, ["默认地区", "自动选择", "香港", "日本", "其他", &fixed]);
+        let pinned = groups.last().unwrap();
+        assert_eq!(pinned["type"].as_str(), Some("select"));
+        assert_eq!(pinned["proxies"][0].as_str(), Some("香港 01"));
+        assert!(pinned["proxies"].as_sequence().unwrap().iter().any(|n| n.as_str() == Some("日本 01")));
         assert_eq!(groups[0]["proxies"][0].as_str().unwrap(), "自动选择");
     }
 
     #[test]
     fn default_target_first() {
+        let _fixture = crate::edition::young_desktop_fixture();
         let parsed = sample();
         let mut st = Settings::default();
         st.default_target = "region:日本".into();
@@ -474,6 +537,7 @@ proxies:
 
     #[test]
     fn dns_no_leak() {
+        let _fixture = crate::edition::young_desktop_fixture();
         let parsed = sample();
         let st = Settings::default();
         let out = generate(&GenInput { settings: &st, parsed: &parsed, sites: &[], geo_ready: true, tun: false });
@@ -529,8 +593,8 @@ proxies:
         let v: Value = serde_yaml::from_str(&out.yaml).unwrap();
         let groups = v["proxy-groups"].as_sequence().unwrap();
         let stable = groups.iter().find(|g| g["name"].as_str() == Some(GROUP_STABLE)).expect("稳定线路");
-        assert_eq!(stable["proxies"].as_sequence().unwrap().len(), 1, "跟着默认地区（日本）");
-        assert_eq!(stable["tolerance"].as_u64(), Some(STABLE_TOLERANCE));
+        assert_eq!(stable["proxies"][0].as_str(), Some("日本 01"), "跟着默认地区（日本）");
+        assert_eq!(out.picks.iter().find(|p| p.name == GROUP_STABLE).unwrap().tolerance, STABLE_TOLERANCE);
         let rules: Vec<String> =
             v["rules"].as_sequence().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
         let pos = |r: &str| rules.iter().position(|x| x == r).unwrap_or_else(|| panic!("缺少 {r}"));
@@ -565,6 +629,7 @@ proxies:
 
     #[test]
     fn young_has_no_research_parts() {
+        let _fixture = crate::edition::young_desktop_fixture();
         let parsed = sample();
         let mut st = Settings::default();
         st.campus_mode = true;

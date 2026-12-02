@@ -2,6 +2,7 @@
 //! 原来的设置存在 sysproxy-backup.json，软件崩溃后下次启动也能恢复。
 
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use sysproxy::Sysproxy;
 
@@ -28,22 +29,24 @@ fn is_ours(p: &Sysproxy, port: u16) -> bool {
     p.enable && p.port == port && (p.host == HOST || p.host == "localhost")
 }
 
-/// 系统代理当前是否指向本软件
-pub fn is_on(port: u16) -> bool {
-    Sysproxy::get_system_proxy().map(|p| is_ours(&p, port)).unwrap_or(false)
+pub fn enable(dir: &Path, port: u16) -> Result<(), String> {
+    let cur = Sysproxy::get_system_proxy()
+        .map_err(|e| crate::tr!("无法读取当前系统代理：{e}", "Can't read the current system proxy: {e}"))?;
+    if is_ours(&cur, port) {
+        return Ok(());
+    }
+    let backup = Backup { enable: cur.enable, host: cur.host, port: cur.port, bypass: cur.bypass };
+    let mut file = tempfile::NamedTempFile::new_in(dir).map_err(backup_error)?;
+    serde_json::to_writer(&mut file, &backup).map_err(backup_error)?;
+    file.flush().map_err(backup_error)?;
+    file.as_file().sync_all().map_err(backup_error)?;
+    file.persist(backup_path(dir)).map_err(backup_error)?;
+    let proxy = Sysproxy { enable: true, host: HOST.into(), port, bypass: BYPASS.into() };
+    proxy.set_system_proxy().map_err(|e| crate::tr!("设置系统代理失败：{e}", "Failed to set the system proxy: {e}"))
 }
 
-pub fn enable(dir: &Path, port: u16) -> Result<(), String> {
-    let cur = Sysproxy::get_system_proxy().unwrap_or_default();
-    // 记下原来的设置（如果已经是我们的，就别覆盖备份）
-    if !is_ours(&cur, port) {
-        let b = Backup { enable: cur.enable, host: cur.host.clone(), port: cur.port, bypass: cur.bypass.clone() };
-        if let Ok(t) = serde_json::to_string(&b) {
-            let _ = std::fs::write(backup_path(dir), t);
-        }
-    }
-    let p = Sysproxy { enable: true, host: HOST.into(), port, bypass: BYPASS.into() };
-    p.set_system_proxy().map_err(|e| crate::tr!("设置系统代理失败：{e}", "Failed to set the system proxy: {e}"))
+fn backup_error(e: impl std::fmt::Display) -> String {
+    crate::tr!("无法保存系统代理备份：{e}", "Can't save the system proxy backup: {e}")
 }
 
 /// 备份里的代理现在能不能连上（只检查本机地址；远程代理无法可靠判断，照常还原）
@@ -52,27 +55,32 @@ fn alive(host: &str, port: u16) -> bool {
     if !local {
         return true;
     }
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let ip = if host == "::1" { std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST) } else {
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    };
+    let addr = std::net::SocketAddr::new(ip, port);
     std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300)).is_ok()
 }
 
 /// 恢复连接前的系统代理设置；没有备份就直接关闭
 pub fn disable(dir: &Path, port: u16) -> Result<(), String> {
-    // 系统代理已经被别的软件接管、而且那个代理还活着（比如先连了科研版再连 Pro，然后断开科研版）：
-    // 不要动它，否则会把正在用的代理关掉
-    if let Ok(cur) = Sysproxy::get_system_proxy() {
-        if cur.enable && !is_ours(&cur, port) && alive(&cur.host, cur.port) {
-            let _ = std::fs::remove_file(backup_path(dir));
-            return Ok(());
-        }
+    let cur = Sysproxy::get_system_proxy()
+        .map_err(|e| crate::tr!("无法读取当前系统代理：{e}", "Can't read the current system proxy: {e}"))?;
+    if !is_ours(&cur, port) {
+        clear_backup(dir)?;
+        return Ok(());
     }
-    let backup: Option<Backup> =
-        std::fs::read_to_string(backup_path(dir)).ok().and_then(|t| serde_json::from_str(&t).ok());
+    let backup = match std::fs::read_to_string(backup_path(dir)) {
+        Ok(text) => Some(serde_json::from_str::<Backup>(&text)
+            .map_err(|e| crate::tr!("系统代理备份无法读取：{e}", "Can't read the system proxy backup: {e}"))?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(crate::tr!("系统代理备份无法读取：{e}", "Can't read the system proxy backup: {e}")),
+    };
     let restore = match backup {
         // 原来就开着别的代理（而且不是我们自己），并且它现在还活着：还原它。
         // 如果那个代理已经退出（比如之前开着 Clash for Young / Clash Verge，后来关掉了），
         // 还原过去就会让整台电脑断网，所以改成直接关闭系统代理。
-        Some(b) if b.enable && !(b.port == port && b.host == HOST) && alive(&b.host, b.port) => {
+        Some(b) if b.enable && !(b.port == port && matches!(b.host.as_str(), HOST | "localhost")) && alive(&b.host, b.port) => {
             Sysproxy { enable: true, host: b.host, port: b.port, bypass: b.bypass }
         }
         Some(b) => {
@@ -82,16 +90,20 @@ pub fn disable(dir: &Path, port: u16) -> Result<(), String> {
         }
         None => Sysproxy { enable: false, host: HOST.into(), port, bypass: BYPASS.into() },
     };
-    let r = restore.set_system_proxy().map_err(|e| crate::tr!("恢复系统代理失败：{e}", "Failed to restore the system proxy: {e}"));
-    let _ = std::fs::remove_file(backup_path(dir));
-    r
+    restore.set_system_proxy()
+        .map_err(|e| crate::tr!("恢复系统代理失败：{e}", "Failed to restore the system proxy: {e}"))?;
+    clear_backup(dir)
 }
 
-/// 启动时检查：上次没正常退出、系统代理还指着我们，而内核没在运行 → 恢复，免得断网
-pub fn recover_on_startup(dir: &Path, port: u16) -> bool {
-    if is_on(port) {
-        let _ = disable(dir, port);
-        return true;
+fn clear_backup(dir: &Path) -> Result<(), String> {
+    match std::fs::remove_file(backup_path(dir)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(crate::tr!("无法清理已恢复的系统代理备份：{e}", "Can't remove the restored system proxy backup: {e}")),
     }
-    false
+}
+
+/// 启动时恢复上次异常退出留下的设置，也兼容未写备份的旧版。
+pub fn recover_on_startup(dir: &Path, port: u16) -> Result<(), String> {
+    disable(dir, port)
 }

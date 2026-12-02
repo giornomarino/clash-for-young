@@ -140,6 +140,7 @@ jobs:
           GITHUB_TOKEN: ${{ matrix.edition == 'research' && secrets.RESEARCH_TOKEN || secrets.GITHUB_TOKEN }}
           # 给更新包签名的私钥（仓库 Settings → Secrets 里的 TAURI_SIGNING_PRIVATE_KEY）。
           # 软件里内置对应的公钥，只安装用这把私钥签过的更新包。两个软件用同一把。
+          NETMEDIC_UPDATE_PUBLIC_KEY: ${{ vars.NETMEDIC_UPDATE_PUBLIC_KEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:

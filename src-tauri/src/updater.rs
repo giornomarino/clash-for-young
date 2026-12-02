@@ -144,8 +144,12 @@ async fn do_install(app: &AppHandle, up: Update) -> Result<(), String> {
     let _g = st.op.lock().await;
     let was_connected = st.connected.load(Ordering::SeqCst) && st.core.is_running();
     st.settings.lock().unwrap().resume_after_update = was_connected;
-    let _ = st.save_settings();
-    let _ = st.disconnect(false);
+    st.save_settings()?;
+    if let Err(error) = st.disconnect(false) {
+        st.settings.lock().unwrap().resume_after_update = false;
+        let _ = st.save_settings();
+        return Err(error);
+    }
 
     if let Err(e) = up.install(bytes) {
         // 没装上：恢复原来的状态

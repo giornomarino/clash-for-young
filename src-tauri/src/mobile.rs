@@ -202,6 +202,9 @@ pub fn generate(input: &MobileInput) -> Result<String, String> {
         groups.push(g);
     }
 
+    // 桌面固定节点的策略由桌面进程维护，导出时还原成手机已有的节点走向。
+    let desktop_nodes: std::collections::HashMap<_, _> = parsed.node_names().into_iter()
+        .map(|node| (configgen::node_group_name(&node, parsed), node)).collect();
     // ── 规则：和电脑一样；指向订阅节点的改成包装组 ──
     let mut node_groups: Vec<String> = vec![];
     let mut rules: Vec<String> = vec![];
@@ -209,7 +212,11 @@ pub fn generate(input: &MobileInput) -> Result<String, String> {
         let mut parts: Vec<String> = r.split(',').map(String::from).collect();
         let ti = if parts.last().map(|x| x == "no-resolve").unwrap_or(false) { parts.len() - 2 } else { parts.len() - 1 };
         if !r.starts_with("AND,") {
-            if let Some(t) = parts.get(ti).cloned() {
+            if let Some(target) = parts.get_mut(ti) {
+                if let Some(node) = desktop_nodes.get(target) {
+                    *target = node.clone();
+                }
+                let t = target.clone();
                 if provider_nodes.contains_key(&t) {
                     if !node_groups.contains(&t) {
                         node_groups.push(t.clone());
@@ -367,6 +374,7 @@ proxies:
 
     #[test]
     fn mobile_config() {
+        let _fixture = crate::edition::young_desktop_fixture();
         let mut st = Settings::default();
         st.subscriptions = vec![
             Subscription { id: "s0".into(), name: "a".into(), url: "https://sub.example/abc".into(), ..Default::default() },

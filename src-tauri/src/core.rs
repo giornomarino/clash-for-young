@@ -17,12 +17,33 @@ pub struct Core {
     child: Mutex<Option<Child>>,
     /// 用户希望内核运行（异常退出时据此判断要不要重启）
     want_running: AtomicBool,
-    restarts: Mutex<Vec<Instant>>,
+    restarts: Mutex<RestartBudget>,
     pub last_error: Mutex<Option<String>>,
     workdir: PathBuf,
     binary: Option<PathBuf>,
     /// 这次启动改用的内核文件（Mac 增强模式下用已授权的那份）
     launch_override: Mutex<Option<PathBuf>>,
+}
+
+#[derive(Default)]
+struct RestartBudget {
+    recent: Vec<Instant>,
+    consecutive_failures: u8,
+}
+
+impl RestartBudget {
+    fn begin(&mut self, now: Instant) -> bool {
+        self.recent.retain(|time| now.duration_since(*time) < Duration::from_secs(60));
+        if self.recent.len() >= 5 || self.consecutive_failures >= 5 {
+            return false;
+        }
+        self.recent.push(now);
+        true
+    }
+
+    fn finish(&mut self, ready: bool) {
+        self.consecutive_failures = if ready { 0 } else { self.consecutive_failures + 1 };
+    }
 }
 
 pub fn exe_name() -> &'static str {
@@ -51,18 +72,15 @@ pub fn find_binary() -> Option<PathBuf> {
 
 impl Core {
     pub fn new(workdir: PathBuf) -> Arc<Core> {
-        let core = Arc::new(Core {
+        Arc::new(Core {
             child: Mutex::new(None),
             want_running: AtomicBool::new(false),
-            restarts: Mutex::new(vec![]),
+            restarts: Mutex::new(RestartBudget::default()),
             last_error: Mutex::new(None),
             workdir,
             binary: find_binary(),
             launch_override: Mutex::new(None),
-        });
-        let watcher = core.clone();
-        std::thread::spawn(move || watcher.supervise());
-        core
+        })
     }
 
     /// 下次启动内核时改用另一个文件；None 恢复用安装包里的
@@ -171,60 +189,69 @@ impl Core {
         }
     }
 
-    /// 启动内核并等它的控制接口就绪
+    /// 确认控制接口和实际代理端口都已就绪后，才允许接管系统代理。
     pub async fn start(&self, api: &Api) -> Result<(), String> {
-        if self.is_running() {
-            return Ok(());
-        }
+        *self.restarts.lock().unwrap() = RestartBudget::default();
         *self.last_error.lock().unwrap() = None;
-        self.spawn()?;
-        self.want_running.store(true, Ordering::SeqCst);
-        let t0 = Instant::now();
-        while t0.elapsed() < Duration::from_secs(15) {
-            if !self.is_running() {
-                self.want_running.store(false, Ordering::SeqCst);
-                let msg = explain_log(&self.log_tail());
-                *self.last_error.lock().unwrap() = Some(msg.clone());
-                return Err(msg);
-            }
-            if api_get(api, "/version").await.is_ok() {
-                return Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+        let result = self.start_and_wait(api).await;
+        self.want_running.store(result.is_ok(), Ordering::SeqCst);
+        if let Err(error) = &result {
+            *self.last_error.lock().unwrap() = Some(error.clone());
         }
-        Err(tr!("代理内核启动超时。{}", "The proxy core took too long to start. {}", explain_log(&self.log_tail())))
+        result
+    }
+
+    async fn start_and_wait(&self, api: &Api) -> Result<(), String> {
+        if !self.is_running() {
+            self.stop_child();
+            self.spawn()?;
+        }
+        let ready = tokio::time::timeout(Duration::from_secs(15), async {
+            while self.is_running() {
+                let addr = std::net::SocketAddr::from(([127, 0, 0, 1], api.mixed_port));
+                let listening = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok();
+                if listening && api_get(api, "/version").await.is_ok_and(|v| v["version"].is_string()) && self.is_running() {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Err(explain_log(&self.log_tail()))
+        }).await.unwrap_or_else(|_| {
+            Err(tr!("代理内核启动超时。{}", "The proxy core took too long to start. {}", explain_log(&self.log_tail())))
+        });
+        if ready.is_err() {
+            self.stop_child();
+        }
+        ready
     }
 
     pub fn stop(&self) {
         self.want_running.store(false, Ordering::SeqCst);
-        if let Some(mut c) = self.child.lock().unwrap().take() {
-            // 先礼貌地请它退出（让它自己清理增强模式的路由），不行再强制结束
-            graceful_stop(&mut c);
+        self.stop_child();
+    }
+
+    fn stop_child(&self) {
+        if let Some(mut child) = self.child.lock().unwrap().take() {
+            graceful_stop(&mut child);
         }
         let _ = std::fs::remove_file(self.pid_path());
     }
 
-    /// 后台线程：内核意外退出时自动重启；一分钟内重启超过 5 次就放弃并报错
-    fn supervise(&self) {
-        loop {
-            std::thread::sleep(Duration::from_secs(2));
-            if !self.want_running.load(Ordering::SeqCst) || self.is_running() {
-                continue;
-            }
-            let mut r = self.restarts.lock().unwrap();
-            r.retain(|t| t.elapsed() < Duration::from_secs(60));
-            if r.len() >= 5 {
-                self.want_running.store(false, Ordering::SeqCst);
-                *self.last_error.lock().unwrap() =
-                    Some(tr!("代理内核反复退出，已停止重启。{}", "The proxy core kept exiting, so it was not restarted again. {}", explain_log(&self.log_tail())));
-                continue;
-            }
-            r.push(Instant::now());
-            drop(r);
-            if let Err(e) = self.spawn() {
-                *self.last_error.lock().unwrap() = Some(e);
-            }
+    /// 由应用持有操作锁调用。返回 true 表示重试耗尽，应该恢复接管的网络设置。
+    pub async fn supervise_once(&self, api: &Api) -> bool {
+        if !self.want_running.load(Ordering::SeqCst) || self.is_running() {
+            return false;
         }
+        if !self.restarts.lock().unwrap().begin(Instant::now()) {
+            self.stop();
+            *self.last_error.lock().unwrap() =
+                Some(tr!("代理内核反复退出，已停止重启。{}", "The proxy core kept exiting, so it was not restarted again. {}", explain_log(&self.log_tail())));
+            return true;
+        }
+        let error = self.start_and_wait(api).await.err();
+        self.restarts.lock().unwrap().finish(error.is_none());
+        *self.last_error.lock().unwrap() = error;
+        false
     }
 
     pub fn log_tail(&self) -> String {
@@ -426,6 +453,19 @@ pub fn pick_port(start: u16, avoid: u16) -> u16 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn restart_budget_catches_slow_failures_and_rapid_crashes() {
+        let now = std::time::Instant::now();
+        for (seconds, ready) in [(15, false), (2, true)] {
+            let mut budget = super::RestartBudget::default();
+            for attempt in 0..5 {
+                assert!(budget.begin(now + std::time::Duration::from_secs(attempt * seconds)));
+                budget.finish(ready);
+            }
+            assert!(!budget.begin(now + std::time::Duration::from_secs(5 * seconds)));
+        }
+    }
+
     use super::*;
 
     /// 模拟软件被强制结束后留下的内核：新 Core 应该能找到并关掉它。需要 CFY_MIHOMO。

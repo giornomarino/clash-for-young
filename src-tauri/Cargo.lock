@@ -519,6 +519,7 @@ version = "0.1.0"
 dependencies = [
  "regex 1.13.1",
  "reqwest 0.12.28",
+ "ring",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -528,6 +529,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
+ "tempfile",
  "tokio",
  "url",
  "urlencoding",
