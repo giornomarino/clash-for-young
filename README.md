@@ -17,22 +17,21 @@
 
 需要更强大、更专业的功能？可以联系我获取 **Pro** 版和 **WRT Pro** 版（适用于 OpenWrt）：📧 annoying-hut-vowel@duck.com
 
-## 下载安装
+## 下载使用
 
-在 [Releases](../../releases) 下载：
+在 [Releases](../../releases) 下载对应的安装包：
 
 | 系统 | 文件 |
 |---|---|
 | Mac（Intel 和 Apple 芯片通用） | `clash-for-young_版本号_universal.dmg` |
-| Windows | `clash-for-young_版本号_x64-setup.exe` |
+| Windows | `clash-for-young_版本号_x64-setup.exe`（推荐）或 `.msi` |
 
-**Mac**：打开 `.dmg`，把 Clash for Young 拖进「应用程序」。没有苹果开发者签名，第一次打开会被拦截：
+Mac：打开 `.dmg`，把「Clash for Young」拖进「应用程序」。应用没有苹果开发者签名，第一次打开会被系统拦截：
 
 - 提示“无法验证开发者”：到「系统设置 → 隐私与安全性」点「仍要打开」
 - 提示“已损坏”：在终端执行 `xattr -dr com.apple.quarantine "/Applications/Clash for Young.app"`
 
-**Windows**：运行安装程序；出现 SmartScreen 提示点「更多信息 → 仍要运行」。
-如果杀毒软件提示 `mihomo.exe` 有风险（代理内核常被误报），请在杀毒软件里恢复它并把安装目录加入白名单。
+Windows：运行安装程序即可；如出现 SmartScreen 提示，点「更多信息 → 仍要运行」。如杀毒软件提示 `mihomo.exe` 有风险（代理内核常被误报），请在杀毒软件里恢复它并把安装目录加入白名单。
 
 ## 万一断网
 
@@ -41,13 +40,6 @@
 - Mac：系统设置 → 网络 → 当前网络 → 详细信息 → 代理，关掉所有勾选
 - Windows：设置 → 网络和 Internet → 代理 → 关闭「使用代理服务器」
 
-
 ## 许可证
 
 GPL-3.0。mihomo 内核同为 GPL-3.0。
-
-## 节点故障切换与 NetMedic
-
-健康探测确认当前出口不可用后，优先选择同国家或地区的常规节点，再按美国、日本、台湾、新加坡、其他国家或地区的顺序选择。实验性节点作为最后一档。订阅可给节点声明 \`experimental: true\`，节点名里的“实验”“试验”、Experimental、Beta 等标记也会被识别。国旗和常见国家名称用于识别出口，无法识别的节点进入“其他”档。显式选择单个节点时，保留该节点作为首选。
-
-一键安装 NetMedic 会校验发布签名。桌面打包请设置 \`NETMEDIC_UPDATE_PUBLIC_KEY\` 为 NetMedic 发布使用的 Ed25519 公钥（32 字节十六进制），GitHub Actions 使用同名仓库变量。旧的未签名发布仍可从发布页手动安装。
