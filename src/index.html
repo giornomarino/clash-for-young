@@ -78,6 +78,7 @@
         </div>
         <button id="refreshBtn" class="ghost" data-en="Update subscriptions">更新订阅</button>
       </div>
+      <div id="subHealthWarn" class="warn hidden"></div>
       <div id="homeSubs"></div>
     </section>
   </main>
@@ -106,6 +107,17 @@
         <label class="switch"><input type="checkbox" id="campusToggle" /></label>
       </div>
     </section>
+
+    <details class="card adv fold" id="checkBox">
+      <summary><span class="fold-title" data-en="Advanced: routing check">高级：分流检查</span></summary>
+      <p class="muted small" data-en="Enter a URL to see which rule it actually matched and which node it used.">输入网址，看它实际命中了哪条规则、走了哪个节点。</p>
+      <form id="checkForm" class="row">
+        <input id="checkUrl" list="siteList" placeholder="例如 discord.com" data-en-placeholder="e.g. discord.com" autocomplete="off" spellcheck="false" />
+        <datalist id="siteList"></datalist>
+        <button type="submit" id="checkBtn" data-en="Check">检查</button>
+      </form>
+      <div id="checkResult"></div>
+    </details>
 
     <div id="fallbackWarn" class="warn hidden"></div>
     <p class="muted small" data-en="Choose a route for each site. &lt;b&gt;Auto&lt;/b&gt; = follow the default region on the Home page (China sites go direct). Changes apply right away; click “Check” to confirm.">给每个网站选择走向。<b>自动</b> = 跟随首页的默认地区（国内网站直连）。改完立即生效，可以点「检查」确认。</p>
@@ -171,8 +183,16 @@
       </div>
     </details>
 
+    <details class="card fold" id="failoverBox">
+      <summary><span class="fold-title" data-en="Auto failover">自动故障转移</span><span id="failoverSummary" class="muted small"></span></summary>
+      <p class="muted small" data-en="Automatically switch to a working node when the current node goes down, preferring regular nodes in the same country or region. Experimental nodes are used only as a last resort and switch back once regular nodes recover.">当前节点不可用时自动切换至可用节点，优先保留同国家或同地区的常规节点；实验性节点仅作最后兜底，常规节点恢复后自动切回。</p>
+      <div class="row actions">
+        <label class="switch"><input type="checkbox" id="failoverToggle" /><span data-en="Auto switch when a node fails">节点失效时自动故障转移</span></label>
+      </div>
+    </details>
+
     <details class="card fold" id="tunBox">
-      <summary><span class="fold-title" data-en="Enhanced mode (TUN)">增强模式（TUN）</span><span id="tunSummary" class="muted small"></span></summary>
+      <summary><span class="fold-title" id="tunTitle" data-en="Enhanced mode (TUN)">增强模式（TUN）</span><span id="tunSummary" class="muted small"></span></summary>
       <p class="muted small" data-en="Normal mode works through the system proxy, which is enough for browsers and most apps. Enhanced mode takes over the network for &lt;b&gt;all apps&lt;/b&gt;, including terminal commands, games and apps that ignore the system proxy.">普通模式通过系统代理工作，浏览器和大部分软件都够用。增强模式会接管电脑上<b>所有程序</b>的网络，包括终端命令、游戏、不认系统代理的软件。</p>
       <p class="muted small" data-en="Recommended if you care about privacy: in normal mode the browser's WebRTC (used for video calls on web pages) bypasses the proxy, so sites can see your real IP. Enhanced mode takes over WebRTC and IPv6 traffic too.">在意隐私的话建议开启：普通模式下浏览器的 WebRTC（网页视频通话用的技术）会绕过代理，网站能看到你的真实 IP；增强模式会把它和 IPv6 流量一起接管。</p>
       <p class="muted small" id="tunHint"></p>
@@ -181,17 +201,16 @@
         <span class="spacer"></span>
         <button type="button" id="tunFixBtn" class="ghost hidden"></button>
       </div>
-    </details>
-
-    <details class="card fold hidden" id="termBox">
-      <summary><span class="fold-title" data-en="Terminal &amp; dev tools">终端与开发工具</span><span id="termSummary" class="muted small"></span></summary>
-      <p class="muted small" data-en="While connected, newly opened terminals use the proxy automatically: git, pip, conda, Hugging Face, curl and more. It's undone when you disconnect, so your terminal still works when the app is off.">连接时，新打开的终端自动走代理：git、pip、conda、Hugging Face、curl 等都会用它。断开时自动撤销，软件关着时终端照常上网。</p>
-      <div class="row actions">
-        <label class="switch"><input type="checkbox" id="termToggle" /><span data-en="Proxy new terminals while connected">连接时让新终端走代理</span></label>
+      <div id="termSection" class="term-section hidden">
+        <div class="field-title" data-en="Terminal &amp; dev tools">终端与开发工具</div>
+        <p class="muted small" data-en="While connected, newly opened terminals use the proxy automatically: git, pip, conda, Hugging Face, curl and more. It's undone when you disconnect, so your terminal still works when the app is off.">连接时，新打开的终端自动走代理：git、pip、conda、Hugging Face、curl 等都会用它。断开时自动撤销，软件关着时终端照常上网。</p>
+        <div class="row actions">
+          <label class="switch"><input type="checkbox" id="termToggle" /><span data-en="Proxy new terminals while connected">连接时让新终端走代理</span></label>
+        </div>
+        <p class="muted small" data-en="For a terminal that's already open, copy a command and paste it in:">已经打开的终端：复制下面的命令粘贴进去。</p>
+        <div class="row actions copy-row" id="termCopy"></div>
+        <p class="muted small" data-en="Tip: Enhanced mode takes over every app, terminals included, so with it on you don't need this.">提示：增强模式会接管所有程序（包括终端），开了增强模式就不需要这一项。</p>
       </div>
-      <p class="muted small" data-en="For a terminal that's already open, copy a command and paste it in:">已经打开的终端：复制下面的命令粘贴进去。</p>
-      <div class="row actions copy-row" id="termCopy"></div>
-      <p class="muted small" data-en="Tip: Enhanced mode takes over every app, terminals included, so with it on you don't need this.">提示：增强模式会接管所有程序（包括终端），开了增强模式就不需要这一项。</p>
     </details>
 
     <details class="card fold" id="mobileBox">
@@ -216,17 +235,6 @@
       </div>
       <div id="netmedicProgress" class="usage hidden"><div id="netmedicProgressBar"></div></div>
       <p id="netmedicHint" class="muted small hidden"></p>
-    </details>
-
-    <details class="card adv fold" id="checkBox">
-      <summary><span class="fold-title" data-en="Advanced: routing check">高级：分流检查</span></summary>
-      <p class="muted small" data-en="Enter a URL to see which rule it actually matched and which node it used.">输入网址，看它实际命中了哪条规则、走了哪个节点。</p>
-      <form id="checkForm" class="row">
-        <input id="checkUrl" list="siteList" placeholder="例如 discord.com" data-en-placeholder="e.g. discord.com" autocomplete="off" spellcheck="false" />
-        <datalist id="siteList"></datalist>
-        <button type="submit" id="checkBtn" data-en="Check">检查</button>
-      </form>
-      <div id="checkResult"></div>
     </details>
 
     <details class="card adv fold" id="nodesBox">

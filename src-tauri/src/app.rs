@@ -277,6 +277,7 @@ impl AppState {
             self.restore_proxy()?;
         }
         self.core.stop();
+        self.picker.clear_scan();
         if remember {
             self.save_settings()?;
         }
@@ -330,14 +331,17 @@ impl AppState {
             let s = self.settings.lock().unwrap();
             (s.subscriptions.clone(), s.node_groups())
         };
-        let texts: Vec<String> =
-            subs.iter().filter_map(|s| std::fs::read_to_string(sub_file(&self.dir, &s.id)).ok()).collect();
-        *self.parsed.lock().unwrap() = subscription::parse_many(&texts, &defs);
+        let pairs: Vec<(String, String)> = subs
+            .iter()
+            .map(|s| (s.id.clone(), std::fs::read_to_string(sub_file(&self.dir, &s.id)).unwrap_or_default()))
+            .collect();
+        *self.parsed.lock().unwrap() = subscription::parse_many_with_ids(&pairs, &defs);
     }
 
     /// 订阅增删改之后：重新合并节点，生成配置；一个节点都没有了就断开
     async fn after_subs_changed(&self) -> Result<(), String> {
         self.reparse();
+        self.picker.clear_scan();
         if self.parsed.lock().unwrap().proxies.is_empty() {
             if self.core.is_running() {
                 self.disconnect(true)?;
@@ -493,6 +497,8 @@ pub struct StateView {
     pub terminal_proxy: bool,
     /// 订阅自动更新间隔（小时），0 = 只手动更新
     pub sub_update_hours: u32,
+    /// 节点失效时自动故障转移（默认开启）
+    pub failover_enabled: bool,
 }
 
 /// 本地开发时的版本号（界面显示为“开发版”）
@@ -555,6 +561,7 @@ fn state_view(app: &AppState) -> StateView {
         campus_mode: st.campus_mode,
         sub_update_hours: st.sub_update_hours,
         terminal_proxy: st.terminal_proxy,
+        failover_enabled: st.failover_enabled,
     }
 }
 
@@ -693,6 +700,23 @@ pub fn set_language(app: S, handle: tauri::AppHandle, language: String) -> Resul
     app.settings.lock().unwrap().language = language;
     app.save_settings()?;
     crate::tray::relabel(&handle);
+    Ok(state_view(&app))
+}
+
+/// 节点失效时自动故障转移开关
+#[tauri::command]
+pub async fn set_failover_enabled(app: S<'_>, enabled: bool) -> Result<StateView, String> {
+    let _g = app.op.lock().await;
+    app.settings.lock().unwrap().failover_enabled = enabled;
+    app.save_settings()?;
+    if enabled {
+        app.picker.kick();
+    } else {
+        app.picker.reset_failover();
+        if app.core.is_running() {
+            app.apply(&[]).await?;
+        }
+    }
     Ok(state_view(&app))
 }
 
@@ -1107,6 +1131,44 @@ pub async fn relaunch_as_admin(app: S<'_>, handle: tauri::AppHandle) -> Result<(
     Ok(())
 }
 
+#[derive(Serialize, Clone, Default, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubHealthWarn {
+    pub id: String,
+    pub name: String,
+    pub is_url: bool,
+    pub failed: usize,
+    pub total: usize,
+}
+
+fn compute_sub_warnings(
+    subs: &[Subscription],
+    sub_nodes: &std::collections::HashMap<String, Vec<String>>,
+    alive: &std::collections::HashSet<String>,
+) -> Vec<SubHealthWarn> {
+    let mut out = vec![];
+    for sub in subs {
+        let Some(nodes) = sub_nodes.get(&sub.id) else {
+            continue;
+        };
+        let total = nodes.len();
+        if total == 0 {
+            continue;
+        }
+        let failed = nodes.iter().filter(|n| !alive.contains(n.as_str())).count();
+        if failed * 2 > total {
+            out.push(SubHealthWarn {
+                id: sub.id.clone(),
+                name: sub.name.clone(),
+                is_url: !sub.url.is_empty(),
+                failed,
+                total,
+            });
+        }
+    }
+    out
+}
+
 #[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
@@ -1124,6 +1186,8 @@ pub struct Status {
     pub error: Option<String>,
     /// 科研版：稳定线路现在用的节点
     pub stable: String,
+    /// 失效节点过半的订阅
+    pub sub_warnings: Vec<SubHealthWarn>,
 }
 
 #[tauri::command]
@@ -1172,6 +1236,11 @@ pub async fn status(app: S<'_>, with_delay: bool) -> Result<Status, String> {
         st.delay = check::api_get(&api, &path).await.ok().and_then(|v| v["delay"].as_u64());
         st.delay_failed = st.delay.is_none();
     }
+    if let Some(alive) = app.picker.last_scan() {
+        let subs = app.settings.lock().unwrap().subscriptions.clone();
+        let sub_nodes = app.parsed.lock().unwrap().sub_nodes.clone();
+        st.sub_warnings = compute_sub_warnings(&subs, &sub_nodes, &alive);
+    }
     Ok(st)
 }
 
@@ -1181,7 +1250,13 @@ pub async fn node_delays(app: S<'_>) -> Result<Value, String> {
     if !app.core.is_running() {
         return Err(tr!("请先连接。", "Connect first."));
     }
-    core::group_delay(&app.api(), configgen::GROUP_FASTEST).await
+    let val = core::group_delay(&app.api(), configgen::GROUP_FASTEST).await?;
+    let alive: std::collections::HashSet<String> = val
+        .as_object()
+        .map(|m| m.iter().filter_map(|(k, d)| d.as_u64().filter(|d| *d > 0).map(|_| k.clone())).collect())
+        .unwrap_or_default();
+    app.picker.record_scan(alive);
+    Ok(val)
 }
 
 #[tauri::command]
@@ -1284,6 +1359,46 @@ pub async fn on_startup(app: &AppState) {
         if let Err(e) = app.connect().await {
             *app.core.last_error.lock().unwrap() = Some(e);
         }
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn failover_enabled_defaults_to_true() {
+        let s = Settings::default();
+        assert!(s.failover_enabled);
+        let parsed: Settings = serde_json::from_str("{}").unwrap();
+        assert!(parsed.failover_enabled);
+    }
+
+    #[test]
+    fn sub_warnings_triggers_only_when_strictly_over_half_fail() {
+        let subs = vec![
+            Subscription { id: "s1".into(), name: "SubA".into(), url: "https://a.example".into(), ..Default::default() },
+            Subscription { id: "s2".into(), name: "SubB".into(), url: String::new(), ..Default::default() },
+            Subscription { id: "s3".into(), name: "SubC".into(), url: "https://c.example".into(), ..Default::default() },
+        ];
+        let mut sub_nodes = HashMap::new();
+        // s1: 2 nodes, 1 alive -> 1/2 failed (not over half)
+        sub_nodes.insert("s1".into(), vec!["a1".into(), "a2".into()]);
+        // s2: 3 nodes, 1 alive -> 2/3 failed (over half)
+        sub_nodes.insert("s2".into(), vec!["b1".into(), "b2".into(), "b3".into()]);
+        // s3: 4 nodes, 1 alive -> 3/4 failed (over half)
+        sub_nodes.insert("s3".into(), vec!["c1".into(), "c2".into(), "c3".into(), "c4".into()]);
+
+        let alive: HashSet<String> = ["a1", "b1", "c1"].into_iter().map(String::from).collect();
+        let warns = compute_sub_warnings(&subs, &sub_nodes, &alive);
+        assert_eq!(
+            warns,
+            vec![
+                SubHealthWarn { id: "s2".into(), name: "SubB".into(), is_url: false, failed: 2, total: 3 },
+                SubHealthWarn { id: "s3".into(), name: "SubC".into(), is_url: true, failed: 3, total: 4 },
+            ]
+        );
     }
 }
 

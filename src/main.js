@@ -92,6 +92,8 @@ function fmtAgo(ms) {
 }
 const SLOW_MS = 1000; // 超过这个延迟就标红点
 let delayWarnOpen = false; // 首页红点的说明是否展开
+let lastFailedNode = "";   // 已弹过失效提示的节点，避免重复 toast
+let warnedSubIds = new Set(); // 已弹过半数失效提示的订阅 id
 function delayClass(d) { return d == null ? "" : d < 300 ? "delay-good" : d < 800 ? "delay-mid" : "delay-slow"; }
 
 // ───────── 走向下拉框 ─────────
@@ -179,9 +181,14 @@ function renderHome() {
   } else if (!on) now = L("小猫在睡觉，点它开始上网", "The cat is asleep. Click it to get online.");
   $("nowText").innerHTML = now;
   const problem = on && delayProblem();
+  const nodeFailed = on && !!status && !!status.node && status.node !== "DIRECT" && !!status.delayFailed;
   if (!problem) delayWarnOpen = false;
-  $("delayWarn").classList.toggle("hidden", !(problem && delayWarnOpen));
-  if (problem) $("delayWarn").textContent = delayWarnText();
+  $("delayWarn").classList.toggle("hidden", !(nodeFailed || (problem && delayWarnOpen)));
+  if (nodeFailed) {
+    $("delayWarn").innerHTML = `${esc(delayWarnText())}<button type="button" class="linklike" data-action="switch-node">${L("切换节点", "Switch node")}</button>`;
+  } else if (problem) {
+    $("delayWarn").textContent = delayWarnText();
+  }
   const showStable = isResearch() && on && status && status.stable;
   $("stableText").classList.toggle("hidden", !showStable);
   if (showStable) $("stableText").textContent = L(`稳定线路（Scholar、下载）· ${status.stable}`, `Stable line (Scholar, downloads) · ${status.stable}`);
@@ -194,6 +201,15 @@ function renderHome() {
 
   const subs = S.subscriptions;
   $("subInfo").textContent = subsCount(subs.length, S.nodeCount);
+  const subWarns = (on && status?.subWarnings) || [];
+  $("subHealthWarn").classList.toggle("hidden", !subWarns.length);
+  $("subHealthWarn").innerHTML = subWarns.map((w) => {
+    const msg = w.isUrl
+      ? L(`订阅「${w.name}」已有 ${w.failed}/${w.total} 个节点失效（过半），请刷新订阅或重新导入订阅链接。`, `Subscription “${w.name}” has ${w.failed}/${w.total} unavailable nodes (over half). Please refresh or re-import the subscription link.`)
+      : L(`订阅「${w.name}」已有 ${w.failed}/${w.total} 个节点失效（过半），请重新导入订阅文件或添加订阅链接。`, `Subscription “${w.name}” has ${w.failed}/${w.total} unavailable nodes (over half). Please re-import the subscription file or add a subscription link.`);
+    const ops = `${w.isUrl ? `<button type="button" class="ghost small-btn" data-sw="refresh" data-sid="${esc(w.id)}">${L("刷新订阅", "Refresh")}</button>` : ""}<button type="button" class="ghost small-btn" data-sw="reimport" data-sid="${esc(w.id)}">${L("重新导入", "Re-import")}</button>`;
+    return `<div class="sub-warn-row"><span>${esc(msg)}</span><span class="sub-warn-ops">${ops}</span></div>`;
+  }).join("");
   $("homeSubs").innerHTML = subs.map((sub) => {
     const u = sub.usage;
     const right = [];
@@ -210,15 +226,36 @@ function delayProblem() {
   return !!status && !!status.node && status.node !== "DIRECT" && (status.delayFailed || (status.delay != null && status.delay > SLOW_MS));
 }
 function delayWarnText() {
+  if (status.delayFailed) {
+    return L(`当前节点「${status.node}」已失效（5 秒内无响应），请切换其他节点或地区。`, `Current node “${status.node}” is unavailable (no response within 5s). Please switch to another node or region.`);
+  }
   const tip = L("可以在下面的「默认地区」换一个地区或节点，或到「设置 → 高级 → 节点列表」测速看看哪些节点能用。",
     "Try another region or node under Default region below, or test all nodes in Settings → Advanced → Node list.");
-  if (status.delayFailed) return L("无法连接：这个节点 5 秒内没有响应，现在可能上不了网。", "Can't connect: this node didn't respond within 5 seconds, so you may be offline.") + tip;
   return L(`延迟过高：${status.delay} ms，网页打开会明显变慢。`, `High latency: ${status.delay} ms, so pages will load slowly.`) + tip;
 }
 $("nowText").addEventListener("click", (e) => {
   if (e.target.id !== "delayDot") return;
   delayWarnOpen = !delayWarnOpen;
   renderHome();
+});
+$("delayWarn").addEventListener("click", (e) => {
+  if (e.target.dataset.action !== "switch-node") return;
+  const sel = $("defaultSelect");
+  sel.scrollIntoView({ behavior: "smooth", block: "center" });
+  sel.focus();
+});
+$("subHealthWarn").addEventListener("click", (e) => {
+  const op = e.target.dataset.sw, sid = e.target.dataset.sid;
+  if (!op) return;
+  if (op === "refresh") {
+    refreshSub(sid);
+  } else if (op === "reimport") {
+    show("settings");
+    render();
+    $("subsBox").open = true;
+    $("subsBox").scrollIntoView({ behavior: "smooth", block: "start" });
+    $("subUrl").focus();
+  }
 });
 
 const nodesText = (n) => L(`${n} 个节点`, n === 1 ? "1 node" : `${n} nodes`);
@@ -314,17 +351,23 @@ function termCommands() {
   };
 }
 function renderTerm() {
-  $("termBox").classList.toggle("hidden", !isResearch());
+  $("termSection").classList.toggle("hidden", !isResearch());
   if (!isResearch()) return;
   $("termToggle").checked = !!S.terminalProxy;
-  $("termSummary").textContent = S.terminalProxy ? L("已开启", "On") : L("关闭", "Off");
   const keys = S.tun.platform === "windows" ? ["ps", "cmd"] : ["unix"];
   const c = termCommands();
   $("termCopy").innerHTML = keys.map((k) => `<button type="button" class="ghost small-btn" data-copy="${k}">${esc(c[k][0])}</button>`).join("");
 }
 
+function renderFailover() {
+  const on = S.failoverEnabled !== false;
+  $("failoverToggle").checked = on;
+  $("failoverSummary").textContent = on ? L("已开启", "On") : L("关闭", "Off");
+}
+
 function renderSettings() {
   renderTerm();
+  renderFailover();
   if (document.activeElement !== $("mixedPort")) $("mixedPort").value = S.mixedPort;
   if (document.activeElement !== $("ctlPort")) $("ctlPort").value = S.controllerPort;
   $("dataDir").textContent = L("数据目录：", "Data folder: ") + S.dataDir;
@@ -370,7 +413,18 @@ function renderTun() {
   const t = S.tun;
   const active = t.enabled && t.privileged;
   $("tunToggle").checked = t.enabled;
-  $("tunSummary").textContent = active ? L("已开启", "On") : t.enabled ? L("未生效", "Not active") : L("关闭", "Off");
+  $("tunTitle").textContent = isResearch()
+    ? L("增强模式（TUN）与终端", "Enhanced mode (TUN) & terminal")
+    : L("增强模式（TUN）", "Enhanced mode (TUN)");
+  if (isResearch()) {
+    const parts = [];
+    if (active) parts.push(L("TUN 已开启", "TUN on"));
+    else if (t.enabled) parts.push(L("TUN 未生效", "TUN inactive"));
+    if (S.terminalProxy) parts.push(L("终端已开启", "Terminal on"));
+    $("tunSummary").textContent = parts.length ? parts.join(" · ") : L("关闭", "Off");
+  } else {
+    $("tunSummary").textContent = active ? L("已开启", "On") : t.enabled ? L("未生效", "Not active") : L("关闭", "Off");
+  }
   let hint = "", fix = "";
   if (t.platform === "mac") {
     hint = L("第一次开启会弹出系统密码框（输入开机密码），给代理内核授权。软件更新后需要再授权一次。", "The first time, macOS asks for your login password to authorize the proxy core. You'll need to authorize again after each app update.");
@@ -401,6 +455,22 @@ async function pollStatus() {
     const st = await invoke("status", { withDelay });
     if (!withDelay && status && st.node === status.node) { st.delay = status.delay; st.delayFailed = status.delayFailed; }
     status = st;
+    if (st.connected && st.node && st.node !== "DIRECT" && st.delayFailed) {
+      if (lastFailedNode !== st.node) {
+        lastFailedNode = st.node;
+        toast(L(`当前节点「${st.node}」已失效，请切换节点`, `Current node “${st.node}” is unavailable. Please switch nodes.`), true);
+      }
+    } else {
+      lastFailedNode = "";
+    }
+    const activeWarnIds = new Set((st.connected && st.subWarnings ? st.subWarnings : []).map((w) => w.id));
+    for (const w of (st.connected && st.subWarnings) || []) {
+      if (!warnedSubIds.has(w.id)) {
+        warnedSubIds.add(w.id);
+        toast(L(`订阅「${w.name}」失效节点已过半（${w.failed}/${w.total}），请刷新或重新导入订阅链接`, `Over half of nodes in “${w.name}” are unavailable (${w.failed}/${w.total}). Please refresh or re-import the subscription link.`), true);
+      }
+    }
+    for (const id of [...warnedSubIds]) if (!activeWarnIds.has(id)) warnedSubIds.delete(id);
     if (S && (S.connected !== st.connected || S.running !== st.running)) await refreshState();
     else if (S) renderHome();
   } catch (_) {}
@@ -667,6 +737,7 @@ $("delayBtn").addEventListener("click", async () => {
     delays = (await call("node_delays")) || {};
     $("delayMsg").textContent = L(`${Object.keys(delays).length} 个节点可用`, `${Object.keys(delays).length} nodes available`);
     renderNodes();
+    pollStatus();
   } catch (_) {
     $("delayMsg").textContent = "";
   } finally {
@@ -692,6 +763,19 @@ $("cfgBtn").addEventListener("click", async () => {
 });
 
 // 增强模式
+$("failoverToggle").addEventListener("change", async (e) => {
+  const enabled = e.target.checked;
+  $("failoverToggle").disabled = true;
+  try {
+    S = await call("set_failover_enabled", { enabled });
+    render();
+    toast(enabled ? L("自动故障转移已开启", "Auto failover is on") : L("自动故障转移已关闭", "Auto failover is off"));
+  } catch (_) {
+    render();
+  } finally {
+    $("failoverToggle").disabled = false;
+  }
+});
 async function setTun(enabled) {
   $("tunToggle").disabled = true;
   try {

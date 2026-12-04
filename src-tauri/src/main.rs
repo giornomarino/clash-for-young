@@ -123,6 +123,7 @@ fn main() {
             app::set_campus_mode,
             app::set_terminal_proxy,
             app::set_sub_update_hours,
+            app::set_failover_enabled,
             netmedic::open_netmedic,
             netmedic::open_netmedic_download,
             netmedic::install_netmedic,

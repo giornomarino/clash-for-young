@@ -1,11 +1,13 @@
-## 节点故障切换升级与 NetMedic 签名校验 · Smart failover & signed NetMedic install
+## 故障转移开关、界面精简与失效提示 · Failover toggle, cleaner settings & failure alerts
 
 **中文**
-- 升级节点健康探测与自动故障切换策略：当前出口不可用时优先切换至同国家/地区的常规节点，再按美国、日本、台湾、新加坡、其他地区依次兜底，自动避开实验性/测试节点。
-- 一键安装 NetMedic 新增严格的下载地址限制与 **Ed25519 发布签名校验**，大幅提升下载安装安全性。
-- 强化内核崩溃重启预算控制、系统代理恢复与配置生成稳定性，并新增跨平台自动化测试流程。
+- 设置页新增「自动故障转移」开关（默认开启），支持按需关闭或开启节点失效自动切换。
+- 设置页中将「终端与开发工具」与「增强模式（TUN）」合并为一栏，界面更紧凑清晰。
+- 将「高级：分流检查」从设置页移动至网站页（位于「我在校园网」下方），排查网站分流更顺手。
+- 新增节点与订阅失效提醒：当前节点失效时直接提示切换节点；某一订阅失效节点过半时提示刷新或重新导入订阅链接。
 
 **English**
-- Upgraded node health checks and automatic failover: prefers healthy standard nodes in the same country/region, then falls back in US → JP → TW → SG → Other order while avoiding experimental/beta nodes.
-- Added strict URL validation and **Ed25519 release signature verification** for one-click NetMedic installation.
-- Improved core restart budgeting, system proxy handling, config generation reliability, and added automated cross-platform tests.
+- Added an **Auto failover** toggle in Settings (enabled by default) to turn automatic node failover on or off.
+- Merged **Terminal & dev tools** into the **Enhanced mode (TUN)** section in Settings for a cleaner layout.
+- Moved **Advanced: routing check** from Settings to the **Sites** page (right below *I'm on the campus network*).
+- Added availability prompts: notifies you to switch nodes when the current node fails, and prompts to refresh or re-import when over half of a subscription's nodes are unavailable.

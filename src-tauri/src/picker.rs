@@ -3,7 +3,7 @@ use crate::app::AppState;
 use crate::check::{self, Api};
 use crate::configgen::{self, PickGroup, GROUP_DEFAULT, GROUP_FASTEST, LEVEL_PENALTY_MS};
 use crate::core;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -13,6 +13,8 @@ const PROBE_SECS: u64 = 30;
 const FULL_SECS: u64 = 300;
 /// 正在用的节点连续几次探测不通就马上重测全组
 const FAILS_TO_RETEST: u8 = 2;
+/// 降级到实验节点后，连续几轮确认常规节点恢复就切回
+const EXPERIMENT_RECOVERY_ROUNDS: u8 = 2;
 /// 延迟取最近几次的平均
 const SAMPLES: usize = 3;
 /// 单次测速的超时（毫秒）
@@ -23,6 +25,7 @@ struct GroupState {
     last_full: Option<Instant>,
     fails: u8,
     failed_over: bool,
+    experiment_recovery_rounds: u8,
     /// 节点 → 最近几次测速（None = 不通）
     samples: HashMap<String, VecDeque<Option<u64>>>,
     /// 软件上次选的节点。内核重新加载配置后会回到第一个节点，靠它恢复
@@ -35,6 +38,8 @@ struct Inner {
     nodes: Vec<(String, NodeClass)>,
     revision: u64,
     state: HashMap<String, GroupState>,
+    /// 最近一次全量测速中可用的节点集合（用于判断订阅是否失效过半）
+    last_scan: Option<HashSet<String>>,
 }
 
 #[derive(Default)]
@@ -64,11 +69,36 @@ impl Picker {
 
     /// 内核刚启动：下一轮全部重测
     pub fn restart(&self) {
-        for s in self.inner.lock().unwrap().state.values_mut() {
+        let mut inner = self.inner.lock().unwrap();
+        inner.last_scan = None;
+        for s in inner.state.values_mut() {
             s.last_full = None;
             s.fails = 0;
         }
+        drop(inner);
         self.wake.notify_one();
+    }
+
+    pub fn record_scan(&self, alive: HashSet<String>) {
+        self.inner.lock().unwrap().last_scan = Some(alive);
+    }
+
+    pub fn last_scan(&self) -> Option<HashSet<String>> {
+        self.inner.lock().unwrap().last_scan.clone()
+    }
+
+    pub fn clear_scan(&self) {
+        self.inner.lock().unwrap().last_scan = None;
+    }
+
+    /// 关闭自动故障转移时清除已切换状态
+    pub fn reset_failover(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        for s in inner.state.values_mut() {
+            s.chosen = None;
+            s.failed_over = false;
+            s.experiment_recovery_rounds = 0;
+        }
     }
 }
 
@@ -215,6 +245,15 @@ fn country_hint(text: &str) -> Option<String> {
     matches.next().is_none().then(|| first.0.to_string())
 }
 
+fn country_field_code(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.len() == 2 && trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
+        let lower = trimmed.to_ascii_lowercase();
+        return Some(if lower == "uk" { "gb".to_string() } else { lower });
+    }
+    country_hint(trimmed)
+}
+
 fn experimental(text: &str) -> bool {
     static MARKER: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     MARKER.get_or_init(|| regex::Regex::new(
@@ -231,7 +270,7 @@ pub fn classify(parsed: &crate::subscription::Parsed) -> Vec<(String, NodeClass)
             let country = proxy
                 .get("country")
                 .and_then(|v| v.as_str())
-                .and_then(country_hint)
+                .and_then(country_field_code)
                 .or_else(|| country_hint(name))
                 .or_else(|| {
                     parsed
@@ -325,6 +364,55 @@ fn choose(
     pick.filter(|name| name.as_str() != current).cloned()
 }
 
+/// 降级到实验节点后，若常规节点连续两轮恢复健康，按地理优先级切回常规节点。
+fn choose_after_scan(
+    g: &PickGroup,
+    nodes: &[(String, NodeClass)],
+    alive: &HashMap<String, u64>,
+    current: &str,
+    failed_over: bool,
+    recovery_rounds: &mut u8,
+) -> Option<String> {
+    let current_is_healthy = alive.contains_key(current);
+    if !current_is_healthy {
+        *recovery_rounds = 0;
+        return choose(g, nodes, alive, current);
+    }
+    if is_experimental(nodes, current) {
+        let current_class = nodes
+            .iter()
+            .find(|(name, _)| name == current)
+            .map(|(_, class)| class);
+        let best_regular = nodes
+            .iter()
+            .filter(|(name, class)| !class.experimental && name.as_str() != current)
+            .filter_map(|(name, class)| {
+                alive.get(name).map(|delay| {
+                    let score = delay + u64::from(g.level(name)) * LEVEL_PENALTY_MS;
+                    (name, replacement_tier(class, current_class), score)
+                })
+            })
+            .min_by_key(|(_, tier, score)| (*tier, *score))
+            .map(|(name, _, _)| name.clone());
+        if let Some(best) = best_regular {
+            *recovery_rounds = recovery_rounds.saturating_add(1);
+            if *recovery_rounds >= EXPERIMENT_RECOVERY_ROUNDS {
+                *recovery_rounds = 0;
+                return Some(best);
+            }
+        } else {
+            *recovery_rounds = 0;
+        }
+        return None;
+    }
+    *recovery_rounds = 0;
+    if failed_over {
+        None
+    } else {
+        choose(g, nodes, alive, current)
+    }
+}
+
 async fn node_delay(api: &Api, node: &str) -> Option<u64> {
     let path = format!(
         "/proxies/{}/delay?timeout={TEST_TIMEOUT_MS}&url={}",
@@ -388,6 +476,7 @@ pub async fn tick(app: &AppState) {
     };
     let pmap = &all["proxies"];
     let default_now = check::str_of(&pmap[GROUP_DEFAULT], "now");
+    let failover_enabled = app.settings.lock().unwrap().failover_enabled;
     let mut full_scan = None;
     for g in &plan {
         // 内核还没换上新配置
@@ -408,15 +497,17 @@ pub async fn tick(app: &AppState) {
             )
         };
         let mut cur = check::str_of(&pmap[&g.name], "now");
-        // 配置重新加载后内核回到了第一个节点：恢复成上次选的
-        if let Some(c) = chosen {
-            if c != cur && nodes.iter().any(|(name, _)| name == &c) {
-                let Ok(_op) = app.op.try_lock() else { continue };
-                if app.picker.inner.lock().unwrap().revision != revision {
-                    return;
-                }
-                if core::select(&api, &g.name, &c).await.is_ok() {
-                    cur = c;
+        // 配置重新加载后内核回到了第一个节点：恢复成上次选的（仅开启自动故障转移时）
+        if failover_enabled {
+            if let Some(c) = chosen {
+                if c != cur && nodes.iter().any(|(name, _)| name == &c) {
+                    let Ok(_op) = app.op.try_lock() else { continue };
+                    if app.picker.inner.lock().unwrap().revision != revision {
+                        return;
+                    }
+                    if core::select(&api, &g.name, &c).await.is_ok() {
+                        cur = c;
+                    }
                 }
             }
         }
@@ -440,7 +531,11 @@ pub async fn tick(app: &AppState) {
         }
         // All managed selectors contain the same candidates. One scan is enough for this tick.
         if full_scan.is_none() {
-            full_scan = Some(group_delays(&api, GROUP_FASTEST).await);
+            let scan = group_delays(&api, GROUP_FASTEST).await;
+            if let Ok(ref delays) = scan {
+                app.picker.record_scan(delays.keys().cloned().collect());
+            }
+            full_scan = Some(scan);
         }
         let Some(Ok(delays)) = full_scan.as_ref() else {
             continue;
@@ -458,17 +553,24 @@ pub async fn tick(app: &AppState) {
             }
             s.last_full = Some(Instant::now());
             s.fails = 0;
+            if !failover_enabled {
+                continue;
+            }
             let alive: HashMap<String, u64> = s
                 .samples
                 .iter()
                 .filter_map(|(n, q)| smoothed(q).map(|d| (n.clone(), d)))
                 .collect();
             let current_is_healthy = alive.contains_key(&cur);
-            let pick = if s.failed_over && current_is_healthy {
-                None
-            } else {
-                choose(g, &nodes, &alive, &cur)
-            };
+            let failed_over = s.failed_over;
+            let pick = choose_after_scan(
+                g,
+                &nodes,
+                &alive,
+                &cur,
+                failed_over,
+                &mut s.experiment_recovery_rounds,
+            );
             (pick, !current_is_healthy)
         };
         let (pick, current_failed) = pick;
@@ -583,8 +685,53 @@ mod tests {
     fn country_and_experiment_can_be_detected_without_proxy_groups() {
         assert_eq!(country_hint("🇯🇵 Tokyo-01").as_deref(), Some("jp"));
         assert_eq!(country_hint("新加坡 01").as_deref(), Some("sg"));
+        assert_eq!(country_field_code("BR").as_deref(), Some("br"));
+        assert_eq!(country_field_code("UK").as_deref(), Some("gb"));
         assert!(experimental("🇸🇬 Beta-01"));
         assert!(!experimental("Fastest US"));
+    }
+
+    #[test]
+    fn experimental_fallback_recovers_after_two_healthy_rounds() {
+        let classes = [
+            ("🇧🇷 Beta-01", Some("br"), true),
+            ("🇧🇷 Reg-01", Some("br"), false),
+            ("🇺🇸 Reg-01", Some("us"), false),
+        ]
+        .into_iter()
+        .map(|(name, country, experimental)| {
+            (
+                name.into(),
+                NodeClass {
+                    country: country.map(String::from),
+                    experimental,
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+        let g = PickGroup {
+            nodes: vec!["🇧🇷 Beta-01".into()],
+            ..Default::default()
+        };
+        let mut recovery = 0;
+        let alive = d(&[("🇧🇷 Beta-01", 20), ("🇧🇷 Reg-01", 120), ("🇺🇸 Reg-01", 10)]);
+        // First healthy round: wait for confirmation
+        assert_eq!(
+            choose_after_scan(&g, &classes, &alive, "🇧🇷 Beta-01", true, &mut recovery),
+            None
+        );
+        assert_eq!(recovery, 1);
+        // Second consecutive healthy round: switch back preferring same country (br) over us
+        assert_eq!(
+            choose_after_scan(&g, &classes, &alive, "🇧🇷 Beta-01", true, &mut recovery).as_deref(),
+            Some("🇧🇷 Reg-01")
+        );
+        assert_eq!(recovery, 0);
+        // Once on a healthy regular node after failover, do not flap further
+        assert_eq!(
+            choose_after_scan(&g, &classes, &alive, "🇧🇷 Reg-01", true, &mut recovery),
+            None
+        );
     }
 
     #[test]

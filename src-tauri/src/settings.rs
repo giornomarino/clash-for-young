@@ -103,6 +103,8 @@ pub struct Settings {
     pub terminal_proxy: bool,
     /// 链接订阅多久自动更新一次（小时），0 = 只手动更新
     pub sub_update_hours: u32,
+    /// 节点失效时自动故障转移（默认开启）
+    pub failover_enabled: bool,
 }
 
 /// 订阅自动更新间隔可选的值（小时），0 = 只手动更新
@@ -130,6 +132,7 @@ impl Default for Settings {
             campus_mode: false,
             terminal_proxy: false,
             sub_update_hours: DEFAULT_SUB_UPDATE_HOURS,
+            failover_enabled: true,
         }
     }
 }

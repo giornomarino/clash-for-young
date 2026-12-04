@@ -97,6 +97,8 @@ pub struct Parsed {
     pub regions: Vec<Region>,
     /// 全部分组（包括没有节点的），给界面管理用
     pub all_groups: Vec<Region>,
+    /// 订阅 id → 该订阅包含的最终节点名（用于判断单订阅节点失效比例）
+    pub sub_nodes: std::collections::HashMap<String, Vec<String>>,
 }
 
 impl Parsed {
@@ -180,6 +182,23 @@ fn usable_items(text: &str) -> Result<Vec<Mapping>, String> {
 pub fn parse_many(texts: &[String], defs: &[NodeGroup]) -> Parsed {
     let proxies = tagged_proxies(texts, defs).into_iter().map(|t| t.proxy).collect();
     let mut parsed = Parsed { proxies, ..Default::default() };
+    parsed.apply_groups(defs);
+    parsed
+}
+
+/// 合并多份订阅的节点并记录每个订阅对应的最终节点名
+pub fn parse_many_with_ids(subs: &[(String, String)], defs: &[NodeGroup]) -> Parsed {
+    let texts: Vec<String> = subs.iter().map(|(_, t)| t.clone()).collect();
+    let tagged = tagged_proxies(&texts, defs);
+    let mut sub_nodes: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    let mut proxies = Vec::with_capacity(tagged.len());
+    for t in tagged {
+        if let Some((id, _)) = subs.get(t.source) {
+            sub_nodes.entry(id.clone()).or_default().push(t.name());
+        }
+        proxies.push(t.proxy);
+    }
+    let mut parsed = Parsed { proxies, sub_nodes, ..Default::default() };
     parsed.apply_groups(defs);
     parsed
 }
