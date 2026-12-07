@@ -20,6 +20,7 @@ mod termproxy;
 mod tray;
 mod tun;
 mod updater;
+mod uri;
 
 use app::AppState;
 use std::time::Duration;
@@ -91,6 +92,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             app::get_state,
             app::add_subscription,
+            app::import_subscription_text,
             app::import_subscription_file,
             app::remove_subscription,
             app::rename_subscription,
@@ -107,6 +109,11 @@ fn main() {
             app::check_url,
             app::core_log,
             app::current_config,
+            app::open_config_file,
+            app::set_core_log_level,
+            app::live_debug_logs,
+            app::diagnose_node_delay,
+            app::set_dialer_proxy,
             app::set_ports,
             app::preview_group,
             app::save_group,

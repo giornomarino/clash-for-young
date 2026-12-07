@@ -33,10 +33,10 @@
       <h1 data-en="Welcome to Clash for Young">欢迎使用 Clash for Young</h1>
       <p data-en="Just one step: paste your subscription link.">只需要一步：粘贴你的订阅链接。</p>
       <form id="welcomeForm" class="row">
-        <input id="welcomeUrl" placeholder="https://… （在机场后台复制 Clash 订阅链接）" data-en-placeholder="https://… (copy the Clash subscription link from your provider's dashboard)" autocomplete="off" spellcheck="false" />
+        <input id="welcomeUrl" placeholder="https://… 或 vless:// / hy2:// / trojan:// 节点链接" data-en-placeholder="https://… or vless:// / hy2:// / trojan:// node link" autocomplete="off" spellcheck="false" />
         <button type="submit" id="welcomeBtn" data-en="Start">开始</button>
       </form>
-      <p class="muted small"><span data-en="No link? You can also">没有链接？也可以</span> <button type="button" class="linklike" id="welcomeFileBtn" data-en="import from a file">从文件导入</button><span data-en=" (a Clash / mihomo .yaml config or subscription file).">（Clash / mihomo 的 .yaml 配置或订阅文件）。</span></p>
+      <p class="muted small"><span data-en="No link? You can also">没有链接？也可以</span> <button type="button" class="linklike" id="welcomeFileBtn" data-en="import from a file">从文件导入</button><span data-en=" or "> 或 </span><button type="button" class="linklike" id="welcomeTextBtn" data-en="paste node links / Base64">粘贴节点链接 / Base64</button><span data-en=".">。</span></p>
       <p class="muted small" id="welcomeLang"></p>
       <p id="welcomeMsg" class="muted small"></p>
     </div>
@@ -151,9 +151,10 @@
       <p class="muted small" data-en="You can add several subscriptions; their nodes are combined and grouped together. Link subscriptions update automatically at the interval below; subscriptions imported from a file don't update.">可以添加多个订阅，所有订阅的节点合在一起使用、一起分组。链接订阅按下面的间隔自动更新；从文件导入的订阅不会自动更新。</p>
       <div id="subsList" class="subs-list"></div>
       <form id="subForm" class="row">
-        <input id="subUrl" placeholder="粘贴订阅链接 https://…" data-en-placeholder="Paste a subscription link https://…" autocomplete="off" spellcheck="false" />
-        <button type="submit" data-en="Add link">添加链接</button>
-        <button type="button" id="subFileBtn" class="ghost" data-en="Import from file">从文件导入</button>
+        <input id="subUrl" placeholder="粘贴订阅链接 https://… 或 vless:// / hy2:// 节点链接" data-en-placeholder="Paste a subscription link https://… or vless:// / hy2:// node link" autocomplete="off" spellcheck="false" />
+        <button type="submit" data-en="Add">添加</button>
+        <button type="button" id="subTextBtn" class="ghost" data-en="Paste links">批量粘贴</button>
+        <button type="button" id="subFileBtn" class="ghost" data-en="Import file">从文件导入</button>
       </form>
       <div class="row actions">
         <span class="muted small" data-en="Auto update">自动更新</span>
@@ -240,6 +241,7 @@
     <details class="card adv fold" id="nodesBox">
       <summary><span class="fold-title" data-en="Advanced: node list">高级：节点列表</span></summary>
       <div class="row actions"><button id="delayBtn" class="ghost" data-en="Test all node latencies">测试全部节点延迟</button><span id="delayMsg" class="muted small"></span></div>
+      <div id="nodeDiagBox" class="diag-panel hidden"></div>
       <div id="nodesList"></div>
     </details>
 
@@ -254,6 +256,16 @@
       <div class="row actions">
         <button id="logBtn" class="ghost" data-en="View core log">查看内核日志</button>
         <button id="cfgBtn" class="ghost" data-en="View generated config">查看生成的配置</button>
+        <button id="openCfgBtn" class="ghost" data-en="Open config in editor">在系统编辑器中打开</button>
+      </div>
+      <div class="row actions">
+        <select id="logLevelSelect" class="narrow-input" title="临时切换运行中内核的日志级别" data-en-title="Temporarily switch running core log level">
+          <option value="warning">log-level: warning</option>
+          <option value="info">log-level: info</option>
+          <option value="debug">log-level: debug</option>
+        </select>
+        <input id="logFilterInput" placeholder="按节点名 / IP / REALITY 过滤实时日志" data-en-placeholder="Filter live logs by node / IP / REALITY" autocomplete="off" spellcheck="false" />
+        <button id="liveLogBtn" class="ghost" data-en="Capture debug logs">抓取实时 Debug 日志</button>
       </div>
       <pre id="logBox" class="logbox hidden"></pre>
       <p id="dataDir" class="muted small"></p>
@@ -318,6 +330,37 @@
         <span class="spacer"></span>
         <button type="button" id="gdCancel" class="ghost" data-en="Cancel">取消</button>
         <button type="submit" data-en="Save">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 粘贴单节点/多节点分享链接或 Base64 订阅 -->
+  <dialog id="importTextDialog" class="wide">
+    <form method="dialog" id="importTextForm">
+      <div class="field-title" data-en="Paste node links or Base64 subscription">粘贴节点链接 / Base64 订阅</div>
+      <p class="muted small" data-en="Supports single or multiple lines of vless://, hysteria2://, hy2://, trojan://, ss://, vmess://, tuic://, Base64 subscriptions (e.g. 3x-ui), or Clash YAML.">支持单行或多行 vless://、hysteria2://、hy2://、trojan://、ss://、vmess://、tuic://，也支持 3x-ui 导出的 Base64 订阅或 Clash YAML。</p>
+      <label class="small muted"><span data-en="Name (optional)">名称（可不填）</span><input id="itName" placeholder="例如 自建 Reality 节点" data-en-placeholder="e.g. Self-hosted Reality" autocomplete="off" /></label>
+      <label class="small muted"><span data-en="Links or subscription content">节点链接或订阅内容</span><textarea id="itContent" rows="8" placeholder="vless://...&#10;hy2://..." spellcheck="false"></textarea></label>
+      <div class="row actions">
+        <span class="spacer"></span>
+        <button type="button" id="itCancel" class="ghost" data-en="Cancel">取消</button>
+        <button type="submit" id="itSave" data-en="Import">导入</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 链式代理（dialer-proxy）配置对话框 -->
+  <dialog id="dialerDialog">
+    <form method="dialog" id="dialerForm">
+      <div class="field-title" id="ddTitle"></div>
+      <p class="muted small" data-en="Bind an upstream proxy node or policy group (dialer-proxy) for this landing node. Preserved across subscription updates.">为该落地节点绑定前置代理节点或策略组（写入 dialer-proxy），订阅更新后仍会持久保留。</p>
+      <label class="small muted"><span data-en="Upstream proxy / group">前置代理（节点或策略组）</span>
+        <select id="ddSelect"></select>
+      </label>
+      <div class="row actions">
+        <span class="spacer"></span>
+        <button type="button" id="ddCancel" class="ghost" data-en="Cancel">取消</button>
+        <button type="submit" id="ddSave" data-en="Save">保存</button>
       </div>
     </form>
   </dialog>

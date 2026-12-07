@@ -8,7 +8,8 @@ let S = null;          // 后端返回的完整状态
 let status = null;     // 首页状态（当前节点、延迟）
 let view = "home";
 let rulesDraft = [];   // 正在编辑的自定义规则
-let delays = {};       // 节点延迟
+let delays = {};       // 节点延迟（毫秒）
+let delayDiag = {};    // 节点诊断结果 { kind, message, debugLogs }
 
 // ───────── 中英文 ─────────
 let LANG = "zh";       // 实际使用的语言，来自后端 S.lang
@@ -225,9 +226,20 @@ function renderHome() {
 function delayProblem() {
   return !!status && !!status.node && status.node !== "DIRECT" && (status.delayFailed || (status.delay != null && status.delay > SLOW_MS));
 }
+function formatDelayKind(kind, msg) {
+  if (kind === "timeout") return L("超时", "Timeout");
+  if (kind === "auth") return L("鉴权失败", "Auth failed");
+  if (kind === "not_found") return L("节点 404", "404 not found");
+  if (kind === "core_error") return msg && msg.includes("An error occurred in the delay test") ? L("内核测速报错", "Core delay error") : L("内核报错", "Core error");
+  if (kind === "network") return L("API 不可达", "API unreachable");
+  return L("失败", "Failed");
+}
 function delayWarnText() {
   if (status.delayFailed) {
-    return L(`当前节点「${status.node}」已失效（5 秒内无响应），请切换其他节点或地区。`, `Current node “${status.node}” is unavailable (no response within 5s). Please switch to another node or region.`);
+    const kindTxt = status.delayErrorKind ? formatDelayKind(status.delayErrorKind, status.delayError) : L("无响应", "no response");
+    const detail = status.delayError ? `：${status.delayError}` : "";
+    return L(`当前节点「${status.node}」测速失败（${kindTxt}${detail}），请切换节点或在「设置 → 高级 → 节点列表」点击诊断。`,
+      `Current node “${status.node}” delay test failed (${kindTxt}${detail}). Switch nodes or click Diagnose in Settings → Advanced → Node list.`);
   }
   const tip = L("可以在下面的「默认地区」换一个地区或节点，或到「设置 → 高级 → 节点列表」测速看看哪些节点能用。",
     "Try another region or node under Default region below, or test all nodes in Settings → Advanced → Node list.");
@@ -378,13 +390,35 @@ function renderSettings() {
 }
 
 function renderNodes() {
+  const dialers = (S && S.dialerProxies) || {};
   $("nodesList").innerHTML = (S.regions || [])
     .map((r) => `<div class="region-block"><div class="region-name">${esc(dn(r.name))} <span class="muted small">${r.nodes.length}</span></div>
       <div class="node-grid">${r.nodes.map((n) => {
         const d = delays[n];
-        const txt = d == null ? (Object.keys(delays).length ? L("超时", "timeout") : "") : d + " ms";
-        const cls = d == null && Object.keys(delays).length ? "delay-slow" : delayClass(d);
-        return `<div class="node-item"><span class="n" title="${esc(n)}">${esc(n)}</span><span class="${cls}">${txt}</span></div>`;
+        const diag = delayDiag[n];
+        let txt = "";
+        let cls = "";
+        let tip = "";
+        if (d != null) {
+          txt = d + " ms";
+          cls = delayClass(d);
+        } else if (diag && diag.kind && diag.kind !== "ok") {
+          txt = formatDelayKind(diag.kind, diag.message);
+          cls = "delay-slow";
+          tip = diag.message || "";
+        } else if (Object.keys(delays).length) {
+          txt = L("失败/超时", "failed");
+          cls = "delay-slow";
+        }
+        const via = dialers[n] ? `<span class="chain-badge" title="${esc(L("前置代理：", "Upstream: ") + dialers[n])}">⛓ ${esc(dn(dialers[n]))}</span>` : "";
+        return `<div class="node-item">
+          <div class="node-main"><span class="n" title="${esc(n)}">${esc(n)}</span>${via}</div>
+          <div class="node-ops">
+            <span class="${cls}" title="${esc(tip)}">${esc(txt)}</span>
+            <button type="button" class="ghost tiny-btn" data-nop="diag" data-node="${esc(n)}" title="${esc(L("单节点测速并抓取握手 debug 日志", "Test node and capture handshake debug logs"))}">${L("诊断", "Diag")}</button>
+            <button type="button" class="ghost tiny-btn" data-nop="dialer" data-node="${esc(n)}" title="${esc(L("配置前置链式代理 (dialer-proxy)", "Configure upstream dialer-proxy"))}">${L("前置", "Chain")}</button>
+          </div>
+        </div>`;
       }).join("")}</div></div>`)
     .join("");
 }
@@ -453,7 +487,12 @@ async function pollStatus() {
   try {
     const withDelay = tick % 6 === 1;
     const st = await invoke("status", { withDelay });
-    if (!withDelay && status && st.node === status.node) { st.delay = status.delay; st.delayFailed = status.delayFailed; }
+    if (!withDelay && status && st.node === status.node) {
+      st.delay = status.delay;
+      st.delayFailed = status.delayFailed;
+      st.delayErrorKind = status.delayErrorKind;
+      st.delayError = status.delayError;
+    }
     status = st;
     if (st.connected && st.node && st.node !== "DIRECT" && st.delayFailed) {
       if (lastFailedNode !== st.node) {
@@ -760,6 +799,134 @@ $("cfgBtn").addEventListener("click", async () => {
   const box = $("logBox");
   box.textContent = (await call("current_config")) || L("（还没有生成配置）", "(no config generated yet)");
   box.classList.remove("hidden");
+});
+$("openCfgBtn").addEventListener("click", async () => {
+  try { await call("open_config_file"); } catch (_) {}
+});
+$("logLevelSelect").addEventListener("change", async (e) => {
+  try {
+    await call("set_core_log_level", { level: e.target.value });
+    toast(L(`已临时切换内核日志级别为 ${e.target.value}`, `Core log-level switched to ${e.target.value}`));
+  } catch (_) {}
+});
+$("liveLogBtn").addEventListener("click", async () => {
+  const btn = $("liveLogBtn");
+  const box = $("logBox");
+  btn.disabled = true;
+  box.classList.remove("hidden");
+  box.textContent = L("正在抓取 2.5 秒实时 debug 日志…", "Capturing 2.5s of live debug logs…");
+  try {
+    const filter = $("logFilterInput").value.trim() || null;
+    const lines = await call("live_debug_logs", { level: "debug", filter, durationMs: 2500 });
+    box.textContent = lines && lines.length ? lines.join("\n") : L("（期间没有匹配的日志，可同时触发一次节点测速或访问网页）", "(no matching logs captured; try triggering a node test or request)");
+  } catch (err) {
+    box.textContent = String(err);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+// 粘贴单节点/多节点链接或 Base64 订阅
+let afterTextImport = null;
+function openImportTextDialog(afterCb) {
+  afterTextImport = afterCb || null;
+  $("itName").value = "";
+  $("itContent").value = "";
+  $("importTextDialog").showModal();
+  $("itContent").focus();
+}
+$("subTextBtn").addEventListener("click", () => openImportTextDialog(null));
+$("welcomeTextBtn").addEventListener("click", () => openImportTextDialog(async () => {
+  try { S = await call("connect", {}, { quiet: true }); } catch (err) { toast(String(err), true); }
+  show("home");
+  tick = 0; pollStatus();
+}));
+$("itCancel").addEventListener("click", () => $("importTextDialog").close());
+$("importTextForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const content = $("itContent").value.trim();
+  if (!content) return;
+  $("itSave").disabled = true;
+  try {
+    S = await call("import_subscription_text", { name: $("itName").value.trim() || null, content });
+    $("importTextDialog").close();
+    render();
+    toast(L(`已导入：现在共 ${S.nodeCount} 个节点`, `Imported: ${S.nodeCount} nodes in total`));
+    if (afterTextImport) await afterTextImport();
+  } catch (_) {
+  } finally {
+    $("itSave").disabled = false;
+  }
+});
+
+// 节点列表：单节点诊断 & 链式代理（dialer-proxy）
+let dialerTargetNode = null;
+function openDialerDialog(nodeName) {
+  dialerTargetNode = nodeName;
+  $("ddTitle").textContent = L(`配置前置代理：${nodeName}`, `Upstream dialer-proxy: ${nodeName}`);
+  const cur = ((S && S.dialerProxies) || {})[nodeName] || "";
+  const groupOpts = [
+    ["默认地区", L("默认地区（策略组）", "Default region (group)")],
+    ["自动选择", L("自动选择（策略组）", "Auto fastest (group)")],
+  ];
+  if (isResearch()) groupOpts.push(["稳定线路", L("稳定线路（策略组）", "Stable line (group)")]);
+  for (const r of (S.regions || [])) groupOpts.push([r.name, `${dn(r.name)} (${L("分组", "group")})`]);
+  const nodeOpts = allNodes().filter((n) => n !== nodeName);
+  let html = `<option value="">${L("不使用前置代理（直连出站）", "None (direct outbound)")}</option>`;
+  html += `<optgroup label="${esc(L("策略组", "Policy groups"))}">` +
+    groupOpts.map(([val, label]) => `<option value="${esc(val)}"${val === cur ? " selected" : ""}>${esc(label)}</option>`).join("") +
+    `</optgroup>`;
+  html += `<optgroup label="${esc(L("单个节点", "Individual nodes"))}">` +
+    nodeOpts.map((n) => `<option value="${esc(n)}"${n === cur ? " selected" : ""}>${esc(n)}</option>`).join("") +
+    `</optgroup>`;
+  $("ddSelect").innerHTML = html;
+  $("dialerDialog").showModal();
+}
+$("ddCancel").addEventListener("click", () => $("dialerDialog").close());
+$("dialerForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (!dialerTargetNode) return;
+  $("ddSave").disabled = true;
+  try {
+    const dialer = $("ddSelect").value;
+    S = await call("set_dialer_proxy", { node: dialerTargetNode, dialer });
+    $("dialerDialog").close();
+    render();
+    toast(dialer ? L(`已为「${dialerTargetNode}」绑定前置代理：${dialer}`, `Bound upstream “${dialer}” for “${dialerTargetNode}”`)
+      : L(`已清除「${dialerTargetNode}」的前置代理`, `Cleared upstream proxy for “${dialerTargetNode}”`));
+  } catch (_) {
+  } finally {
+    $("ddSave").disabled = false;
+  }
+});
+$("nodesList").addEventListener("click", async (e) => {
+  const btn = e.target.closest("[data-nop]");
+  if (!btn) return;
+  const op = btn.dataset.nop, node = btn.dataset.node;
+  if (op === "dialer") return openDialerDialog(node);
+  if (op === "diag") {
+    const box = $("nodeDiagBox");
+    btn.disabled = true;
+    box.classList.remove("hidden");
+    box.innerHTML = `<div class="muted small">${esc(L(`正在诊断「${node}」并抓取内核 debug 日志…`, `Diagnosing “${node}” and capturing debug logs…`))}</div>`;
+    try {
+      const r = await call("diagnose_node_delay", { name: node }, { quiet: true });
+      delayDiag[node] = r;
+      if (r.delay != null) delays[node] = r.delay;
+      else delete delays[node];
+      renderNodes();
+      const statusHtml = r.delay != null
+        ? `<span class="${delayClass(r.delay)}"><b>${r.delay} ms</b> (${L("测速正常", "OK")})</span>`
+        : `<span class="delay-slow"><b>${esc(formatDelayKind(r.kind, r.message))}</b>${r.message ? ` — ${esc(r.message)}` : ""}</span>`;
+      const logsText = r.debugLogs && r.debugLogs.length ? r.debugLogs.join("\n") : L("（本次握手未捕获到 debug 日志）", "(no debug logs captured for this handshake)");
+      box.innerHTML = `<div class="sub-line"><div><b>${esc(node)}</b> · ${statusHtml}</div><button type="button" class="ghost tiny-btn" id="closeDiagBtn">✕</button></div><pre class="logbox">${esc(logsText)}</pre>`;
+      $("closeDiagBtn")?.addEventListener("click", () => box.classList.add("hidden"));
+    } catch (err) {
+      box.innerHTML = `<div class="error">${esc(err)}</div>`;
+    } finally {
+      btn.disabled = false;
+    }
+  }
 });
 
 // 增强模式

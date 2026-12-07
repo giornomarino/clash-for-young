@@ -321,3 +321,9 @@ button.delay-dot:hover { filter: brightness(1.1); }
 /* 彩蛋：掉落的小猫，盖在最上层但不挡点击 */
 #catRain { position: fixed; inset: 0; pointer-events: none; overflow: hidden; z-index: 9999; }
 #catRain img { position: absolute; left: 0; top: 0; image-rendering: pixelated; will-change: transform; }
+.node-main { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+.node-ops { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.tiny-btn { padding: 2px 7px; font-size: 11px; line-height: 1.4; }
+.chain-badge { font-size: 11px; padding: 1px 6px; border-radius: 999px; background: rgba(99, 102, 241, 0.14); color: var(--accent, #6366f1); white-space: nowrap; flex-shrink: 0; }
+.diag-panel { margin: 8px 0 12px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border, rgba(128,128,128,0.25)); background: var(--card-bg, rgba(128,128,128,0.06)); }
+.diag-panel .logbox { margin-top: 8px; max-height: 220px; }

@@ -100,6 +100,47 @@ impl Core {
         self.workdir.join("config.yaml")
     }
 
+    /// 预检配置文件：执行内置 `mihomo -t -d <workdir> -f <temp_path>`。
+    /// 若内核二进制不存在（如未配置 CFY_MIHOMO 的纯单元测试）则跳过。
+    pub fn validate_config(&self, temp_path: &Path) -> Result<(), String> {
+        let over = self.launch_override.lock().unwrap().clone();
+        let Some(bin) = over.or_else(|| self.binary.clone()) else {
+            return Ok(());
+        };
+        let mut cmd = Command::new(&bin);
+        cmd.arg("-t")
+            .arg("-d")
+            .arg(&self.workdir)
+            .arg("-f")
+            .arg(temp_path)
+            .stdin(Stdio::null());
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+        let output = cmd
+            .output()
+            .map_err(|e| tr!("无法执行配置预检（mihomo -t）：{e}", "Can't run config validation (mihomo -t): {e}"))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = format!("{stdout}\n{stderr}").trim().to_string();
+        let summary = detail
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .rev()
+            .take(6)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
+        Err(tr!(
+            "配置校验未通过（已保留原可用配置）：\n{summary}",
+            "Config validation failed (previous working config preserved):\n{summary}"
+        ))
+    }
+
     fn log_path(&self) -> PathBuf {
         self.workdir.join("core.log")
     }

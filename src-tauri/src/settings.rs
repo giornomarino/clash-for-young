@@ -105,6 +105,8 @@ pub struct Settings {
     pub sub_update_hours: u32,
     /// 节点失效时自动故障转移（默认开启）
     pub failover_enabled: bool,
+    /// 链式代理（dialer-proxy）：落地节点名 → 前置代理节点名或策略组名
+    pub dialer_proxies: BTreeMap<String, String>,
 }
 
 /// 订阅自动更新间隔可选的值（小时），0 = 只手动更新
@@ -133,6 +135,7 @@ impl Default for Settings {
             terminal_proxy: false,
             sub_update_hours: DEFAULT_SUB_UPDATE_HOURS,
             failover_enabled: true,
+            dialer_proxies: BTreeMap::new(),
         }
     }
 }

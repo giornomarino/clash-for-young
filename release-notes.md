@@ -1,13 +1,13 @@
-## 故障转移开关、界面精简与失效提示 · Failover toggle, cleaner settings & failure alerts
+## 协议兼容、配置加固、实时诊断与链式代理 · Protocol compatibility, config hardening, live diagnostics & dialer-proxy
 
 **中文**
-- 设置页新增「自动故障转移」开关（默认开启），支持按需关闭或开启节点失效自动切换。
-- 设置页中将「终端与开发工具」与「增强模式（TUN）」合并为一栏，界面更紧凑清晰。
-- 将「高级：分流检查」从设置页移动至网站页（位于「我在校园网」下方），排查网站分流更顺手。
-- 新增节点与订阅失效提醒：当前节点失效时直接提示切换节点；某一订阅失效节点过半时提示刷新或重新导入订阅链接。
+- 新增通用节点链接与 Base64 订阅解析器：支持直接粘贴或批量导入 `vless://`（含 Reality）、`hysteria2://` / `hy2://`、`trojan://`、`ss://`、`vmess://`、`tuic://` 单节点链接，以及 3x-ui 等面板导出的 Base64 订阅，兼容含 Emoji 和空格的节点备注。
+- 加固配置生成与校验流程：无损透传全部代理字段与嵌套配置，对 `short-id`、`uuid`、`password`、`public-key` 等敏感字段强制加引号保护，Reality 节点自动补全 `client-fingerprint: chrome`，并在覆盖前执行 `mihomo -t` 预检。
+- 升级测速错误分类与内置诊断能力：区分请求超时、API 404/鉴权失败与内核测速报错；节点列表新增一键「诊断」抓取握手 debug 日志；端口与日志页新增「在系统编辑器中打开」、日志级别临时切换与按节点名/IP 过滤的实时 Debug 日志抓取。
+- 新增链式代理（`dialer-proxy`）配置：可为自建落地节点绑定前置节点或策略组，订阅更新后持久保留。
 
 **English**
-- Added an **Auto failover** toggle in Settings (enabled by default) to turn automatic node failover on or off.
-- Merged **Terminal & dev tools** into the **Enhanced mode (TUN)** section in Settings for a cleaner layout.
-- Moved **Advanced: routing check** from Settings to the **Sites** page (right below *I'm on the campus network*).
-- Added availability prompts: notifies you to switch nodes when the current node fails, and prompts to refresh or re-import when over half of a subscription's nodes are unavailable.
+- Added universal URI & Base64 subscription parser: paste or batch-import `vless://` (including Reality), `hysteria2://` / `hy2://`, `trojan://`, `ss://`, `vmess://`, `tuic://` links and 3x-ui Base64 subscriptions with tolerant Emoji/space fragment decoding.
+- Hardened config generation and validation: lossless proxy field passthrough, forced string quoting for sensitive fields (`short-id`, `uuid`, `password`, `public-key`, etc.), automatic `client-fingerprint: chrome` fallback for Reality nodes, and `mihomo -t` pre-flight check before overwriting `core/config.yaml`.
+- Upgraded latency diagnostics: distinguishes timeouts, HTTP 404/auth failures, and core delay errors; added one-click per-node handshake debug log capture, "Open config in editor", live `log-level` switching, and filtered live debug log capture.
+- Added persistent chained proxy (`dialer-proxy`) binding per node in the node list.

@@ -159,23 +159,51 @@ pub fn validate(text: &str) -> Result<usize, String> {
     Ok(n)
 }
 
-fn usable_items(text: &str) -> Result<Vec<Mapping>, String> {
-    let doc: Value = serde_yaml::from_str(text).map_err(|_| not_clash_hint(text))?;
-    let list = doc
-        .get("proxies")
-        .and_then(|v| v.as_sequence())
-        .ok_or_else(|| not_clash_hint(text))?;
-    Ok(list
-        .iter()
-        .filter_map(|item| item.as_mapping())
+fn filter_usable_mappings(list: Vec<Mapping>) -> Vec<Mapping> {
+    list.into_iter()
         .filter(|map| {
             let name = map.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
             let has_server =
                 map.get("server").is_some() || map.get("type").and_then(|v| v.as_str()) == Some("wireguard");
             !name.is_empty() && map.get("type").is_some() && has_server && !info_regex().is_match(name)
         })
-        .cloned()
-        .collect())
+        .collect()
+}
+
+fn parse_yaml_proxies(text: &str) -> Option<Vec<Mapping>> {
+    let doc: Value = serde_yaml::from_str(text).ok()?;
+    let list = doc.get("proxies").and_then(|v| v.as_sequence())?;
+    let items: Vec<Mapping> = list.iter().filter_map(|item| item.as_mapping().cloned()).collect();
+    Some(filter_usable_mappings(items))
+}
+
+fn usable_items(text: &str) -> Result<Vec<Mapping>, String> {
+    // 1. 标准 Clash / mihomo YAML
+    if let Some(items) = parse_yaml_proxies(text) {
+        return Ok(items);
+    }
+    // 2. 明文单行 / 多行代理分享链接（vless://、hy2://、trojan://、ss://、vmess://、tuic://）
+    if crate::uri::contains_share_uri(text) {
+        let items = filter_usable_mappings(crate::uri::parse_uris(text));
+        if !items.is_empty() {
+            return Ok(items);
+        }
+    }
+    // 3. Base64 编码订阅（如 3x-ui 面板导出）
+    if let Some(decoded) = crate::uri::decode_base64_utf8(text) {
+        if let Some(items) = parse_yaml_proxies(&decoded) {
+            if !items.is_empty() {
+                return Ok(items);
+            }
+        }
+        if crate::uri::contains_share_uri(&decoded) {
+            let items = filter_usable_mappings(crate::uri::parse_uris(&decoded));
+            if !items.is_empty() {
+                return Ok(items);
+            }
+        }
+    }
+    Err(not_clash_hint(text))
 }
 
 /// 合并多份订阅的节点。无法解析的那份直接跳过。defs：分组定义；节点不能和分组重名
@@ -439,5 +467,34 @@ proxies:
         let u = parse_usage("upload=100; download=200; total=1000; expire=1700000000").unwrap();
         assert_eq!(u.total, 1000);
         assert_eq!(u.expire, 1700000000);
+    }
+
+    #[test]
+    fn parse_direct_uris_and_base64_sub() {
+        let uris = "\
+vless://5dfb7457-31a1-4be8-a417-b546d5bcfd69@137.220.37.153:443?type=tcp&security=reality&pbk=ulpevDy9KJTj1GqvXT7EtIOPFIn1d1u9m58SyFpEjjU&sni=www.apple.com&sid=1e23&flow=xtls-rprx-vision#🇺🇸 US-vultr-reality
+hy2://pass123@hy.example.com:443?sni=hy.example.com&insecure=1#🇹🇼 TW-HY2
+";
+        assert_eq!(validate(uris).unwrap(), 2);
+        let p = parse(uris, &default_groups()).unwrap();
+        assert_eq!(p.node_names(), vec!["🇺🇸 US-vultr-reality", "🇹🇼 TW-HY2"]);
+        assert_eq!(p.regions[0].name, "美国");
+        assert_eq!(p.regions[1].name, "台湾");
+
+        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut b64 = String::new();
+        for chunk in uris.as_bytes().chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            b64.push(T[((n >> 18) & 63) as usize] as char);
+            b64.push(T[((n >> 12) & 63) as usize] as char);
+            b64.push(if chunk.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
+            b64.push(if chunk.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+        }
+        assert_eq!(validate(&b64).unwrap(), 2);
+        let p2 = parse(&b64, &default_groups()).unwrap();
+        assert_eq!(p2.node_names(), vec!["🇺🇸 US-vultr-reality", "🇹🇼 TW-HY2"]);
     }
 }

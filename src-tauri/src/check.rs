@@ -37,6 +37,18 @@ pub struct ExitIp {
     pub via_node: String,
 }
 
+/// 单节点延迟测试与诊断结果（区分超时、鉴权/404、内核报错及实时 debug 日志）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelayResult {
+    pub delay: Option<u64>,
+    /// "ok" | "timeout" | "auth" | "not_found" | "core_error" | "network"
+    pub kind: String,
+    pub message: Option<String>,
+    #[serde(default)]
+    pub debug_logs: Vec<String>,
+}
+
 /// 一次“检查分流”的完整结果。
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -217,17 +229,293 @@ fn normalize_chains(mut chains: Vec<String>, pmap: &Value) -> Vec<String> {
     chains
 }
 
-/// 内核自带的延迟测试：让指定节点去访问 url，返回毫秒数。
-async fn node_delay(cfg: &Api, node: &str, url: &str) -> Result<u64, String> {
+/// 内核自带的延迟测试（带详细错误分类）：区分请求超时、API 404/鉴权失败、内核 delay 报错与网络异常。
+pub async fn test_proxy_delay(cfg: &Api, node: &str, url: &str, timeout_ms: u64) -> DelayResult {
     let path = format!(
-        "/proxies/{}/delay?timeout=5000&url={}",
+        "/proxies/{}/delay?timeout={timeout_ms}&url={}",
         urlencoding::encode(node),
         urlencoding::encode(url)
     );
-    let v = api_get(cfg, &path).await?;
-    v.get("delay")
-        .and_then(|d| d.as_u64())
-        .ok_or_else(|| tr!("延迟测试没有返回结果", "The latency test returned no result"))
+    let client = match reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(timeout_ms.saturating_add(4000).max(8000)))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return DelayResult {
+                delay: None,
+                kind: "network".into(),
+                message: Some(e.to_string()),
+                debug_logs: vec![],
+            };
+        }
+    };
+    let resp = match with_auth(client.get(api_url(cfg, &path)), cfg).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            let kind = if e.is_timeout() { "timeout" } else { "network" };
+            let msg = if e.is_timeout() {
+                tr!("测速请求超时", "Delay test request timed out")
+            } else {
+                tr!("连不上控制 API：{e}", "Can't reach control API: {e}")
+            };
+            return DelayResult {
+                delay: None,
+                kind: kind.into(),
+                message: Some(msg),
+                debug_logs: vec![],
+            };
+        }
+    };
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    let api_msg = body
+        .get("message")
+        .and_then(|m| m.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return DelayResult {
+            delay: None,
+            kind: "auth".into(),
+            message: Some(tr!(
+                "控制 API 鉴权失败（{}）",
+                "Control API authentication failed ({})",
+                status.as_u16()
+            )),
+            debug_logs: vec![],
+        };
+    }
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return DelayResult {
+            delay: None,
+            kind: "not_found".into(),
+            message: Some(
+                api_msg.unwrap_or_else(|| tr!("节点不存在（HTTP 404）", "Proxy not found (HTTP 404)")),
+            ),
+            debug_logs: vec![],
+        };
+    }
+    if !status.is_success() {
+        let raw_msg = api_msg.unwrap_or_else(|| {
+            if text.trim().is_empty() {
+                format!("HTTP {}", status.as_u16())
+            } else {
+                text.trim().to_string()
+            }
+        });
+        let is_timeout = status == reqwest::StatusCode::GATEWAY_TIMEOUT
+            || raw_msg.to_ascii_lowercase().contains("timeout");
+        return DelayResult {
+            delay: None,
+            kind: if is_timeout { "timeout" } else { "core_error" }.into(),
+            message: Some(raw_msg),
+            debug_logs: vec![],
+        };
+    }
+    if let Some(d) = body.get("delay").and_then(|v| v.as_u64()) {
+        DelayResult {
+            delay: Some(d),
+            kind: "ok".into(),
+            message: None,
+            debug_logs: vec![],
+        }
+    } else {
+        DelayResult {
+            delay: None,
+            kind: "core_error".into(),
+            message: Some(
+                api_msg.unwrap_or_else(|| tr!("延迟测试没有返回有效延迟", "Delay test returned no valid latency")),
+            ),
+            debug_logs: vec![],
+        }
+    }
+}
+
+/// 通过 PATCH /configs 临时调整运行中 mihomo 的 log-level（warning / info / debug）
+pub async fn set_core_log_level(cfg: &Api, level: &str) -> Result<(), String> {
+    let level = match level.trim().to_ascii_lowercase().as_str() {
+        "debug" => "debug",
+        "info" => "info",
+        "warning" => "warning",
+        "error" => "error",
+        "silent" => "silent",
+        _ => return Err(tr!("不支持的日志级别", "Unsupported log level")),
+    };
+    let client = api_client()?;
+    let resp = with_auth(client.patch(api_url(cfg, "/configs")), cfg)
+        .json(&serde_json::json!({ "log-level": level }))
+        .send()
+        .await
+        .map_err(|e| tr!("切换日志级别失败：{e}", "Failed to switch log level: {e}"))?;
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        let text = resp.text().await.unwrap_or_default();
+        Err(tr!("内核拒绝切换日志级别：{text}", "Core rejected log-level change: {text}"))
+    }
+}
+
+/// 连接 mihomo `GET /logs?level=<level>` 抓取一段实时日志（支持 chunked 流式响应）
+pub async fn capture_live_logs(
+    cfg: &Api,
+    level: &str,
+    stop: std::sync::Arc<AtomicBool>,
+    max_wait: Duration,
+    max_lines: usize,
+) -> Vec<String> {
+    let controller = cfg.controller.clone();
+    let secret = cfg.secret.clone();
+    let level = level.to_string();
+    tokio::task::spawn_blocking(move || {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::{SocketAddr, TcpStream};
+
+        let Ok(addr) = controller.parse::<SocketAddr>() else {
+            return vec![];
+        };
+        let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
+            return vec![];
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let mut req = format!(
+            "GET /logs?level={} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+            urlencoding::encode(&level),
+            controller
+        );
+        if !secret.is_empty() {
+            req.push_str(&format!("Authorization: Bearer {}\r\n", secret));
+        }
+        req.push_str("\r\n");
+        if stream.write_all(req.as_bytes()).is_err() {
+            return vec![];
+        }
+
+        let mut br = BufReader::new(stream);
+        let mut line = String::new();
+        let mut status_ok = false;
+        let header_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if Instant::now() >= header_deadline {
+                return vec![];
+            }
+            line.clear();
+            match br.read_line(&mut line) {
+                Ok(0) => return vec![],
+                Ok(_) => {
+                    let t = line.trim();
+                    if t.starts_with("HTTP/1.") && t.contains(" 200") {
+                        status_ok = true;
+                    }
+                    if t.is_empty() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
+                    continue;
+                }
+                Err(_) => return vec![],
+            }
+        }
+        if !status_ok {
+            return vec![];
+        }
+
+        let mut out = Vec::new();
+        let deadline = Instant::now() + max_wait;
+        while out.len() < max_lines && !stop.load(Ordering::SeqCst) && Instant::now() < deadline {
+            line.clear();
+            match br.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let t = line.trim();
+                    if t.is_empty() || t.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        continue;
+                    }
+                    if let Ok(v) = serde_json::from_str::<Value>(t) {
+                        let lv = v.get("type").and_then(Value::as_str).unwrap_or("log");
+                        let payload = v.get("payload").and_then(Value::as_str).unwrap_or(t);
+                        out.push(format!("[{lv}] {payload}"));
+                    } else {
+                        out.push(t.to_string());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+        out
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// 一键单节点诊断：同时订阅 `/logs?level=debug` 并触发单节点测速，抓取本次握手相关的内核报错日志
+pub async fn diagnose_proxy_delay(
+    cfg: &Api,
+    node: &str,
+    server: Option<&str>,
+    url: &str,
+    timeout_ms: u64,
+) -> DelayResult {
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let log_stop = stop.clone();
+    let log_cfg = cfg.clone();
+    let log_task = tokio::spawn(async move {
+        capture_live_logs(
+            &log_cfg,
+            "debug",
+            log_stop,
+            Duration::from_millis(timeout_ms.saturating_add(2000)),
+            120,
+        )
+        .await
+    });
+    // 给日志流建立连接留出极短时间
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let mut res = test_proxy_delay(cfg, node, url, timeout_ms).await;
+    // 等候尾部 debug 日志刷出
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    stop.store(true, Ordering::SeqCst);
+    let raw_logs = log_task.await.unwrap_or_default();
+
+    let node_lc = node.to_ascii_lowercase();
+    let srv_lc = server.map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+    let keywords = [
+        "reality", "vless", "vmess", "trojan", "hysteria", "tuic", "tls", "handshake",
+        "authentication", "error", "warn", "timeout", "eof", "reset", "dial", "cert",
+    ];
+    let matched: Vec<String> = raw_logs
+        .iter()
+        .filter(|l| {
+            let lc = l.to_ascii_lowercase();
+            (!node_lc.is_empty() && lc.contains(&node_lc))
+                || (!srv_lc.is_empty() && lc.contains(&srv_lc))
+                || keywords.iter().any(|k| lc.contains(k))
+        })
+        .cloned()
+        .collect();
+    res.debug_logs = if matched.is_empty() {
+        raw_logs.into_iter().take(30).collect()
+    } else {
+        matched.into_iter().take(40).collect()
+    };
+    res
+}
+
+/// 内核自带的延迟测试：让指定节点去访问 url，返回毫秒数。
+async fn node_delay(cfg: &Api, node: &str, url: &str) -> Result<u64, String> {
+    let r = test_proxy_delay(cfg, node, url, 5000).await;
+    match r.delay {
+        Some(d) => Ok(d),
+        None => Err(r.message.unwrap_or_else(|| tr!("延迟测试没有返回结果", "The latency test returned no result"))),
+    }
 }
 
 fn normalize_url(input: &str) -> Result<url::Url, String> {
