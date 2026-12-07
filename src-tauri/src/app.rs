@@ -171,6 +171,10 @@ impl AppState {
         let path = self.core.config_path();
         let tmp = path.with_extension("yaml.tmp");
         std::fs::write(&tmp, out.yaml).map_err(|e| tr!("无法写入配置：{e}", "Can't write the config file: {e}"))?;
+        if let Err(err) = self.core.validate_config(&tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
         std::fs::rename(&tmp, &path).map_err(|e| tr!("无法写入配置：{e}", "Can't write the config file: {e}"))?;
         self.picker.set_plan(out.picks, crate::picker::classify(&parsed));
         Ok(out.fallbacks)
@@ -499,6 +503,8 @@ pub struct StateView {
     pub sub_update_hours: u32,
     /// 节点失效时自动故障转移（默认开启）
     pub failover_enabled: bool,
+    /// 链式代理（dialer-proxy）：落地节点名 → 前置代理节点名或策略组名
+    pub dialer_proxies: std::collections::BTreeMap<String, String>,
 }
 
 /// 本地开发时的版本号（界面显示为“开发版”）
@@ -562,6 +568,7 @@ fn state_view(app: &AppState) -> StateView {
         sub_update_hours: st.sub_update_hours,
         terminal_proxy: st.terminal_proxy,
         failover_enabled: st.failover_enabled,
+        dialer_proxies: st.dialer_proxies.clone(),
     }
 }
 
@@ -574,11 +581,60 @@ pub fn get_state(app: S) -> StateView {
     state_view(&app)
 }
 
-/// 添加订阅链接（同一个链接已存在就更新它）
+/// 添加订阅链接（同一个链接已存在就更新它）；也支持直接粘贴单行/多行节点分享链接（vless://、hy2:// 等）或 Base64/YAML 内容
 #[tauri::command]
 pub async fn add_subscription(app: S<'_>, url: String) -> Result<StateView, String> {
     let _g = app.op.lock().await;
-    app.fetch_url_sub(&url).await?;
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let is_http = (lower.starts_with("http://") || lower.starts_with("https://")) && !trimmed.contains('\n');
+    if is_http {
+        app.fetch_url_sub(trimmed).await?;
+    } else {
+        let default_name = if crate::uri::contains_share_uri(trimmed) {
+            let uris = crate::uri::parse_uris(trimmed);
+            if uris.len() == 1 {
+                uris[0]
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .unwrap_or_else(|| tr!("导入的节点", "Imported node"))
+            } else {
+                tr!("导入的节点", "Imported nodes")
+            }
+        } else {
+            tr!("导入的订阅", "Imported")
+        };
+        app.import_file_sub(&default_name, trimmed)?;
+    }
+    app.after_subs_changed().await?;
+    Ok(state_view(&app))
+}
+
+/// 直接从文本导入节点链接（支持单行/多行 vless://、hysteria2:// 等或 Base64/YAML 订阅）
+#[tauri::command]
+pub async fn import_subscription_text(app: S<'_>, name: Option<String>, content: String) -> Result<StateView, String> {
+    let _g = app.op.lock().await;
+    let label = name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if crate::uri::contains_share_uri(&content) {
+                let uris = crate::uri::parse_uris(&content);
+                if uris.len() == 1 {
+                    uris[0]
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                        .unwrap_or_else(|| tr!("导入的节点", "Imported node"))
+                } else {
+                    tr!("导入的节点", "Imported nodes")
+                }
+            } else {
+                tr!("导入的订阅", "Imported")
+            }
+        });
+    app.import_file_sub(&label, &content)?;
     app.after_subs_changed().await?;
     Ok(state_view(&app))
 }
@@ -968,6 +1024,11 @@ fn rename_refs(s: &mut Settings, old: &str, new: &str) {
             r.target = n.clone();
         }
     }
+    for v in s.dialer_proxies.values_mut() {
+        if v == old {
+            *v = new.to_string();
+        }
+    }
 }
 
 impl AppState {
@@ -1183,6 +1244,10 @@ pub struct Status {
     pub delay: Option<u64>,
     /// 测了延迟但节点没响应（超时或连不上）
     pub delay_failed: bool,
+    /// 测速失败的细分类型（timeout / auth / not_found / core_error / network）
+    pub delay_error_kind: Option<String>,
+    /// 测速失败的具体原因
+    pub delay_error: Option<String>,
     pub error: Option<String>,
     /// 科研版：稳定线路现在用的节点
     pub stable: String,
@@ -1228,13 +1293,13 @@ pub async fn status(app: S<'_>, with_delay: bool) -> Result<Status, String> {
         st.flag = r.flag.clone();
     }
     if with_delay && cur != "DIRECT" && !cur.is_empty() {
-        let path = format!(
-            "/proxies/{}/delay?timeout=5000&url={}",
-            urlencoding::encode(&cur),
-            urlencoding::encode("https://www.gstatic.com/generate_204")
-        );
-        st.delay = check::api_get(&api, &path).await.ok().and_then(|v| v["delay"].as_u64());
-        st.delay_failed = st.delay.is_none();
+        let r = check::test_proxy_delay(&api, &cur, "https://www.gstatic.com/generate_204", 5000).await;
+        st.delay = r.delay;
+        st.delay_failed = r.delay.is_none();
+        if st.delay_failed {
+            st.delay_error_kind = Some(r.kind);
+            st.delay_error = r.message;
+        }
     }
     if let Some(alive) = app.picker.last_scan() {
         let subs = app.settings.lock().unwrap().subscriptions.clone();
@@ -1275,6 +1340,123 @@ pub fn core_log(app: S) -> String {
 #[tauri::command]
 pub fn current_config(app: S) -> String {
     std::fs::read_to_string(app.core.config_path()).unwrap_or_default()
+}
+
+/// 用系统默认编辑器打开 core/config.yaml
+#[tauri::command]
+pub fn open_config_file(app: S) -> Result<(), String> {
+    let path = app.core.config_path();
+    if !path.exists() {
+        return Err(tr!("配置文件还没有生成。", "Config file hasn't been generated yet."));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-t")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| tr!("无法打开配置文件：{e}", "Can't open config file: {e}"))?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", ""])
+            .arg(&path)
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .map_err(|e| tr!("无法打开配置文件：{e}", "Can't open config file: {e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| tr!("无法打开配置文件：{e}", "Can't open config file: {e}"))?;
+    }
+    Ok(())
+}
+
+/// 临时切换运行中内核的日志级别（warning / info / debug）
+#[tauri::command]
+pub async fn set_core_log_level(app: S<'_>, level: String) -> Result<(), String> {
+    if !app.core.is_running() {
+        return Err(tr!("请先连接。", "Connect first."));
+    }
+    check::set_core_log_level(&app.api(), &level).await
+}
+
+/// 抓取一段实时内核日志（连接 GET /logs?level=debug），支持按节点名/IP 过滤
+#[tauri::command]
+pub async fn live_debug_logs(
+    app: S<'_>,
+    level: Option<String>,
+    filter: Option<String>,
+    duration_ms: Option<u64>,
+) -> Result<Vec<String>, String> {
+    if !app.core.is_running() {
+        return Err(tr!("请先连接。", "Connect first."));
+    }
+    let lv = level.unwrap_or_else(|| "debug".into());
+    let ms = duration_ms.unwrap_or(2000).clamp(300, 10_000);
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let logs = check::capture_live_logs(&app.api(), &lv, stop, Duration::from_millis(ms), 200).await;
+    let kw = filter.unwrap_or_default().trim().to_ascii_lowercase();
+    if kw.is_empty() {
+        Ok(logs)
+    } else {
+        Ok(logs.into_iter().filter(|l| l.to_ascii_lowercase().contains(&kw)).collect())
+    }
+}
+
+/// 一键单节点诊断：区分超时/404/鉴权失败/内核报错，并抓取该次握手对应的 debug 日志
+#[tauri::command]
+pub async fn diagnose_node_delay(app: S<'_>, name: String) -> Result<check::DelayResult, String> {
+    if !app.core.is_running() {
+        return Err(tr!("请先连接。", "Connect first."));
+    }
+    let server = {
+        let parsed = app.parsed.lock().unwrap();
+        parsed
+            .proxies
+            .iter()
+            .find(|p| p.get("name").and_then(|v| v.as_str()) == Some(name.as_str()))
+            .and_then(|p| p.get("server").and_then(|v| v.as_str()))
+            .map(String::from)
+    };
+    Ok(check::diagnose_proxy_delay(
+        &app.api(),
+        &name,
+        server.as_deref(),
+        "https://www.gstatic.com/generate_204",
+        5000,
+    )
+    .await)
+}
+
+/// 为指定落地节点绑定或清除前置链式代理（dialer-proxy），持久化保存在 settings.json
+#[tauri::command]
+pub async fn set_dialer_proxy(app: S<'_>, node: String, dialer: String) -> Result<StateView, String> {
+    let _g = app.op.lock().await;
+    let node = node.trim().to_string();
+    let dialer = dialer.trim().to_string();
+    if node.is_empty() {
+        return Err(tr!("请指定落地节点。", "Specify a landing node."));
+    }
+    if !dialer.is_empty() && dialer == node {
+        return Err(tr!("前置代理不能与落地节点相同。", "The upstream dialer proxy can't be the same as the node itself."));
+    }
+    {
+        let mut s = app.settings.lock().unwrap();
+        if dialer.is_empty() {
+            s.dialer_proxies.remove(&node);
+        } else {
+            s.dialer_proxies.insert(node, dialer);
+        }
+    }
+    app.save_settings()?;
+    app.apply(&[]).await?;
+    Ok(state_view(&app))
 }
 
 /// 导出手机配置：写到「下载」文件夹并在访达 / 资源管理器里选中它，返回文件路径

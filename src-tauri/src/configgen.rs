@@ -366,6 +366,10 @@ pub fn generate(input: &GenInput) -> GenOutput {
     // 所有节点都允许转发 UDP：很多订阅默认写 udp: false，但服务器其实支持。
     // 增强模式下 WebRTC、游戏、语音通话走 UDP，开了才能经节点出去（WebRTC 显示的是节点 IP）；
     // 服务器真不支持也只是这些 UDP 连接失败，和关着一样，不会泄漏真实 IP。
+    let valid_group_names: std::collections::HashSet<String> = groups
+        .iter()
+        .filter_map(|g| g.get("name").and_then(Value::as_str).map(String::from))
+        .collect();
     let proxies: Vec<Value> = parsed
         .proxies
         .iter()
@@ -373,6 +377,23 @@ pub fn generate(input: &GenInput) -> GenOutput {
         .map(|mut p| {
             p.remove("experimental");
             p.insert(s("udp"), Value::from(true));
+            normalize_proxy_mapping(&mut p);
+            if let Some(name) = p.get("name").and_then(Value::as_str).map(String::from) {
+                if let Some(dialer) = st.dialer_proxies.get(&name).map(|v| v.trim()).filter(|v| !v.is_empty()) {
+                    if dialer != name
+                        && (all_nodes.iter().any(|n| n == dialer) || valid_group_names.contains(dialer))
+                    {
+                        p.insert(s("dialer-proxy"), s(dialer));
+                    } else {
+                        fallbacks.push(crate::tr!(
+                            "链式代理 {} → {}",
+                            "Chained proxy {} → {}",
+                            name,
+                            dialer
+                        ));
+                    }
+                }
+            }
             Value::Mapping(p)
         })
         .collect();
@@ -400,12 +421,128 @@ pub fn generate(input: &GenInput) -> GenOutput {
         ("proxy-groups", Value::Sequence(groups)),
         ("rules", seq(rules)),
     ]);
+    let raw_yaml = serde_yaml::to_string(&root).unwrap_or_default();
     let yaml = format!(
         "# 由 {} 自动生成，每次修改设置都会覆盖。请不要手动编辑。\n{}",
         crate::edition::name(),
-        serde_yaml::to_string(&root).unwrap_or_default()
+        quote_sensitive_yaml_fields(&raw_yaml)
     );
     GenOutput { yaml, fallbacks, picks }
+}
+
+/// 强制保持为字符串类型的 YAML 敏感字段名
+const SENSITIVE_STRING_KEYS: &[&str] = &[
+    "short-id",
+    "uuid",
+    "password",
+    "public-key",
+    "name",
+    "secret",
+    "obfs-password",
+    "encryption",
+    "dialer-proxy",
+    "mldsa65-verify",
+];
+
+fn force_string_field(m: &mut Mapping, key: &str) {
+    let k = Value::from(key);
+    if let Some(v) = m.get_mut(&k) {
+        match v {
+            Value::String(_) => {}
+            Value::Number(n) => *v = Value::String(n.to_string()),
+            Value::Bool(b) => *v = Value::String(b.to_string()),
+            Value::Null => *v = Value::String(String::new()),
+            _ => {}
+        }
+    }
+}
+
+/// 无损规范化单个 proxy：保留所有未知字段与嵌套对象，
+/// 仅对敏感字符串字段做强类型保护，并为缺少 client-fingerprint 的 Reality 节点补全 chrome。
+pub fn normalize_proxy_mapping(p: &mut Mapping) {
+    for key in ["name", "uuid", "password", "obfs-password", "encryption", "dialer-proxy", "servername", "sni"] {
+        force_string_field(p, key);
+    }
+    let has_reality = if let Some(Value::Mapping(ro)) = p.get_mut(&Value::from("reality-opts")) {
+        force_string_field(ro, "short-id");
+        force_string_field(ro, "public-key");
+        force_string_field(ro, "mldsa65-verify");
+        true
+    } else {
+        false
+    };
+    if has_reality {
+        let missing_fp = p
+            .get("client-fingerprint")
+            .and_then(Value::as_str)
+            .map(|v| v.trim().is_empty())
+            .unwrap_or(true);
+        if missing_fp {
+            p.insert(s("client-fingerprint"), s("chrome"));
+        }
+    }
+}
+
+/// 对序列化后的 YAML 文本中敏感字段强制使用双引号输出，
+/// 防止如 `0123`、`1e23`、`e3` 等十六进制 `short-id` 或特殊字符串被去引号或误解析为数值。
+pub fn quote_sensitive_yaml_fields(yaml: &str) -> String {
+    let mut out = String::with_capacity(yaml.len() + 256);
+    for line in yaml.split_inclusive('\n') {
+        let (body, nl) = match line.strip_suffix('\n') {
+            Some(b) => (b, "\n"),
+            None => (line, ""),
+        };
+        if let Some(quoted) = maybe_quote_line(body) {
+            out.push_str(&quoted);
+        } else {
+            out.push_str(body);
+        }
+        out.push_str(nl);
+    }
+    out
+}
+
+fn maybe_quote_line(line: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let indent_len = line.len() - trimmed.len();
+    let (prefix_end, rest) = if let Some(after_dash) = trimmed.strip_prefix("- ") {
+        (indent_len + 2, after_dash)
+    } else {
+        (indent_len, trimmed)
+    };
+    let colon_pos = rest.find(':')?;
+    let key = rest[..colon_pos].trim();
+    if !SENSITIVE_STRING_KEYS.contains(&key) {
+        return None;
+    }
+    let after_colon = &rest[colon_pos + 1..];
+    if !after_colon.is_empty() && !after_colon.starts_with(' ') {
+        return None;
+    }
+    let val_raw = after_colon.trim();
+    if matches!(val_raw, "|" | ">" | "|-" | ">-" | "|+" | ">+")
+        || val_raw.starts_with('{')
+        || val_raw.starts_with('[')
+    {
+        return None;
+    }
+    let text = if val_raw.is_empty() {
+        String::new()
+    } else if (val_raw.starts_with('"') && val_raw.ends_with('"'))
+        || (val_raw.starts_with('\'') && val_raw.ends_with('\''))
+    {
+        match serde_yaml::from_str::<Value>(val_raw) {
+            Ok(Value::String(s)) => s,
+            _ => val_raw[1..val_raw.len() - 1].to_string(),
+        }
+    } else {
+        val_raw.to_string()
+    };
+    let quoted = serde_json::to_string(&text).ok()?;
+    Some(format!("{}{key}: {quoted}", &line[..prefix_end]))
 }
 
 fn select_group(name: &str, nodes: &[String]) -> Value {
@@ -646,5 +783,89 @@ proxies:
         assert_eq!(rule_line(&r, "DIRECT").unwrap(), "IP-CIDR,1.2.3.4/32,DIRECT,no-resolve");
         let bad = CustomRule { kind: "suffix".into(), value: "a,b".into(), target: "DIRECT".into() };
         assert!(rule_line(&bad, "DIRECT").is_none());
+    }
+
+    #[test]
+    fn yaml_quoting_reality_fallback_and_dialer_proxy_roundtrip() {
+        let _fixture = crate::edition::young_desktop_fixture();
+        let sub = r#"
+proxies:
+  - name: "🇺🇸 US-vultr-reality"
+    type: vless
+    server: 137.220.37.153
+    port: 443
+    uuid: 5dfb7457-31a1-4be8-a417-b546d5bcfd69
+    network: tcp
+    tls: true
+    flow: xtls-rprx-vision
+    servername: www.apple.com
+    reality-opts:
+      public-key: ulpevDy9KJTj1GqvXT7EtIOPFIn1d1u9m58SyFpEjjU
+      short-id: "1e23"
+    smux:
+      enabled: true
+  - name: "🇺🇸 US-shortid-octal"
+    type: vless
+    server: 1.2.3.4
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    tls: true
+    client-fingerprint: safari
+    reality-opts:
+      public-key: ulpevDy9KJTj1GqvXT7EtIOPFIn1d1u9m58SyFpEjjU
+      short-id: "0012"
+  - name: "🇺🇸 US-relay"
+    type: hysteria2
+    server: 5.6.7.8
+    port: 443
+    password: "007"
+    obfs: salamander
+    obfs-password: "1e5"
+"#;
+        let parsed = parse(sub, &default_groups()).unwrap();
+        let mut st = Settings::default();
+        st.dialer_proxies.insert("🇺🇸 US-vultr-reality".into(), "🇺🇸 US-relay".into());
+        let out = generate(&GenInput { settings: &st, parsed: &parsed, sites: &[], geo_ready: false, tun: false });
+
+        assert!(out.yaml.contains("short-id: \"1e23\""), "yaml:\n{}", out.yaml);
+        assert!(out.yaml.contains("short-id: \"0012\""), "yaml:\n{}", out.yaml);
+        assert!(out.yaml.contains("password: \"007\""), "yaml:\n{}", out.yaml);
+        assert!(out.yaml.contains("obfs-password: \"1e5\""), "yaml:\n{}", out.yaml);
+        assert!(out.yaml.contains("dialer-proxy: \"🇺🇸 US-relay\""), "yaml:\n{}", out.yaml);
+
+        let v: Value = serde_yaml::from_str(&out.yaml).unwrap();
+        let proxies = v["proxies"].as_sequence().unwrap();
+        let p0 = &proxies[0];
+        assert_eq!(p0["name"].as_str(), Some("🇺🇸 US-vultr-reality"));
+        assert_eq!(p0["client-fingerprint"].as_str(), Some("chrome"));
+        assert_eq!(p0["flow"].as_str(), Some("xtls-rprx-vision"));
+        assert_eq!(p0["reality-opts"]["short-id"].as_str(), Some("1e23"));
+        assert_eq!(p0["smux"]["enabled"].as_bool(), Some(true));
+        assert_eq!(p0["dialer-proxy"].as_str(), Some("🇺🇸 US-relay"));
+
+        let p1 = &proxies[1];
+        assert_eq!(p1["client-fingerprint"].as_str(), Some("safari"));
+        assert_eq!(p1["reality-opts"]["short-id"].as_str(), Some("0012"));
+
+        let p2 = &proxies[2];
+        assert_eq!(p2["password"].as_str(), Some("007"));
+        assert_eq!(p2["obfs-password"].as_str(), Some("1e5"));
+
+        if let Ok(bin) = std::env::var("CFY_MIHOMO") {
+            let dir = std::env::temp_dir().join(format!("cfy-reality-t-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let cfg_path = dir.join("config.yaml");
+            std::fs::write(&cfg_path, &out.yaml).unwrap();
+            let o = std::process::Command::new(&bin)
+                .args(["-t", "-d"])
+                .arg(&dir)
+                .arg("-f")
+                .arg(&cfg_path)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
+            assert!(o.status.success() && text.contains("test is successful"), "{text}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
