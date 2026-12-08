@@ -341,6 +341,13 @@ fn parse_vless(raw: &str) -> Result<Mapping, String> {
         if let Some(pqv) = q_nonempty(&q, &["pqv"]) {
             ro.insert(s("mldsa65-verify"), s(pqv));
         }
+        // Xray v26.9.8+ / v26.11+ 要求 REALITY 握手携带 X25519MLKEM768；
+        // 默认开启（除非链接显式传 support-x25519mlkem768=false / 0）
+        let mlkem = match q_nonempty(&q, &["support-x25519mlkem768", "support_x25519mlkem768", "x25519mlkem768"]) {
+            Some(v) => !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"),
+            None => true,
+        };
+        ro.insert(s("support-x25519mlkem768"), Value::Bool(mlkem));
         m.insert(s("reality-opts"), Value::Mapping(ro));
         let fp = q_nonempty(&q, &["fp", "client-fingerprint"]).unwrap_or("chrome");
         m.insert(s("client-fingerprint"), s(fp));
@@ -684,6 +691,11 @@ mod tests {
         let ro = m.get("reality-opts").and_then(Value::as_mapping).unwrap();
         assert_eq!(ro.get("public-key").and_then(Value::as_str), Some("ulpevDy9KJTj1GqvXT7EtIOPFIn1d1u9m58SyFpEjjU"));
         assert_eq!(ro.get("short-id").and_then(Value::as_str), Some("1e23"));
+        assert_eq!(ro.get("support-x25519mlkem768").and_then(Value::as_bool), Some(true));
+
+        let link_no_mlkem = "vless://5dfb7457-31a1-4be8-a417-b546d5bcfd69@1.2.3.4:443?security=reality&pbk=abc&sni=example.com&sid=e3&support-x25519mlkem768=false#no-mlkem";
+        let m_no = parse_uri(link_no_mlkem).unwrap();
+        assert_eq!(m_no["reality-opts"]["support-x25519mlkem768"].as_bool(), Some(false));
 
         // 缺少 fp 时自动补全 chrome，sid=0012 保持字符串，空 sid 保留 ""
         let link2 = "vless://5dfb7457-31a1-4be8-a417-b546d5bcfd69@1.2.3.4:443?security=reality&pbk=abc&sni=example.com&sid=0012&encryption=mlkem768x25519plus#test";

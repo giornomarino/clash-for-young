@@ -467,6 +467,9 @@ pub fn normalize_proxy_mapping(p: &mut Mapping) {
         force_string_field(ro, "short-id");
         force_string_field(ro, "public-key");
         force_string_field(ro, "mldsa65-verify");
+        if !ro.contains_key(&Value::from("support-x25519mlkem768")) {
+            ro.insert(s("support-x25519mlkem768"), Value::Bool(true));
+        }
         true
     } else {
         false
@@ -840,6 +843,7 @@ proxies:
         assert_eq!(p0["client-fingerprint"].as_str(), Some("chrome"));
         assert_eq!(p0["flow"].as_str(), Some("xtls-rprx-vision"));
         assert_eq!(p0["reality-opts"]["short-id"].as_str(), Some("1e23"));
+        assert_eq!(p0["reality-opts"]["support-x25519mlkem768"].as_bool(), Some(true));
         assert_eq!(p0["smux"]["enabled"].as_bool(), Some(true));
         assert_eq!(p0["dialer-proxy"].as_str(), Some("🇺🇸 US-relay"));
 
