@@ -359,7 +359,8 @@ pub fn generate(input: &GenInput) -> GenOutput {
         ("mtu", Value::from(1500)),
         ("auto-route", Value::from(true)),
         ("auto-detect-interface", Value::from(true)),
-        ("strict-route", Value::from(false)),
+        // 严格路由：防止路由器局域网 DNS（如 192.168.0.1）绕过 utun 导致 DNS 污染/泄漏
+        ("strict-route", Value::from(true)),
         ("dns-hijack", seq(vec!["any:53".into(), "tcp://any:53".into()])),
     ]);
 
@@ -417,6 +418,8 @@ pub fn generate(input: &GenInput) -> GenOutput {
         ("profile", profile),
         ("dns", dns),
         ("tun", tun),
+        // 域名嗅探：兜底纠正被本地/局域网 DNS 污染的 IP 连接，并让按域名分流规则对裸 IP 连接生效
+        ("sniffer", sniffer()),
         ("proxies", Value::Sequence(proxies)),
         ("proxy-groups", Value::Sequence(groups)),
         ("rules", seq(rules)),
@@ -428,6 +431,32 @@ pub fn generate(input: &GenInput) -> GenOutput {
         quote_sensitive_yaml_fields(&raw_yaml)
     );
     GenOutput { yaml, fallbacks, picks }
+}
+
+/// 域名嗅探配置：从 TLS / HTTP / QUIC 握手中提取真实域名并覆盖目标地址，
+/// 防止程序拿到被污染的 IP 后连错服务器，同时让站点分流规则生效。
+fn sniffer() -> Value {
+    let ports = |list: &[&str]| map(vec![("ports", seq(list.iter().map(|p| p.to_string()).collect()))]);
+    let http = map(vec![
+        ("ports", seq(vec!["80".into(), "8080-8880".into()])),
+        ("override-destination", Value::from(true)),
+    ]);
+    map(vec![
+        ("enable", Value::from(true)),
+        ("force-dns-mapping", Value::from(true)),
+        ("parse-pure-ip", Value::from(true)),
+        ("override-destination", Value::from(true)),
+        (
+            "sniff",
+            map(vec![
+                ("HTTP", http),
+                ("TLS", ports(&["443", "8443"])),
+                ("QUIC", ports(&["443", "8443"])),
+            ]),
+        ),
+        // 这些连接嗅探出来的名字不是真域名，或者嗅探会出问题
+        ("skip-domain", seq(vec!["Mijia Cloud".into(), "+.push.apple.com".into()])),
+    ])
 }
 
 /// 强制保持为字符串类型的 YAML 敏感字段名
@@ -659,6 +688,11 @@ proxies:
         assert!(!out.yaml.contains("GEOSITE"));
         assert_eq!(v["tun"]["enable"].as_bool(), Some(true));
         assert_eq!(v["tun"]["mtu"].as_u64(), Some(1500));
+        assert_eq!(v["tun"]["strict-route"].as_bool(), Some(true));
+        assert_eq!(v["sniffer"]["enable"].as_bool(), Some(true));
+        assert_eq!(v["sniffer"]["force-dns-mapping"].as_bool(), Some(true));
+        assert_eq!(v["sniffer"]["parse-pure-ip"].as_bool(), Some(true));
+        assert_eq!(v["sniffer"]["override-destination"].as_bool(), Some(true));
         let hijack: Vec<&str> = v["tun"]["dns-hijack"]
             .as_sequence()
             .unwrap()
