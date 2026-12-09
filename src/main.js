@@ -416,11 +416,45 @@ function renderNodes() {
           <div class="node-ops">
             <span class="${cls}" title="${esc(tip)}">${esc(txt)}</span>
             <button type="button" class="ghost tiny-btn" data-nop="diag" data-node="${esc(n)}" title="${esc(L("单节点测速并抓取握手 debug 日志", "Test node and capture handshake debug logs"))}">${L("诊断", "Diag")}</button>
-            <button type="button" class="ghost tiny-btn" data-nop="dialer" data-node="${esc(n)}" title="${esc(L("配置前置链式代理 (dialer-proxy)", "Configure upstream dialer-proxy"))}">${L("前置", "Chain")}</button>
           </div>
         </div>`;
       }).join("")}</div></div>`)
     .join("");
+  renderDialers();
+}
+
+function renderDialers() {
+  const dialers = (S && S.dialerProxies) || {};
+  const entries = Object.entries(dialers);
+  $("dialerList").innerHTML = entries.length
+    ? entries.map(([landing, upstream]) => `<div class="dialer-row">
+        <span class="dialer-chain"><b>${esc(dn(upstream))}</b> <span class="muted">→</span> <b>${esc(landing)}</b></span>
+        <button type="button" class="ghost danger tiny-btn" data-unpair="${esc(landing)}">${L("移除", "Remove")}</button>
+      </div>`).join("")
+    : `<p class="muted small">${L("暂未配置链式代理。", "No chained proxies configured yet.")}</p>`;
+
+  const nodes = [...new Set(allNodeNames())];
+  const prevUp = $("dialerUpstream").value;
+  const prevLand = $("dialerLanding").value;
+  const groupOpts = [
+    ["默认地区", L("默认地区（策略组）", "Default region (group)")],
+    ["自动选择", L("自动选择（策略组）", "Auto fastest (group)")],
+  ];
+  if (isResearch()) groupOpts.push(["稳定线路", L("稳定线路（策略组）", "Stable line (group)")]);
+  for (const r of (S.regions || [])) groupOpts.push([r.name, `${dn(r.name)} (${L("分组", "group")})`]);
+
+  let upHtml = `<option value="">${L("选择前置代理…", "Select upstream proxy…")}</option>`;
+  upHtml += `<optgroup label="${esc(L("策略组", "Policy groups"))}">` +
+    groupOpts.map(([val, label]) => `<option value="${esc(val)}"${val === prevUp ? " selected" : ""}>${esc(label)}</option>`).join("") +
+    `</optgroup>`;
+  upHtml += `<optgroup label="${esc(L("单个节点", "Individual nodes"))}">` +
+    nodes.map((n) => `<option value="${esc(n)}"${n === prevUp ? " selected" : ""}>${esc(n)}</option>`).join("") +
+    `</optgroup>`;
+  $("dialerUpstream").innerHTML = upHtml;
+
+  let landHtml = `<option value="">${L("选择落地节点…", "Select landing node…")}</option>` +
+    nodes.map((n) => `<option value="${esc(n)}"${n === prevLand ? " selected" : ""}>${esc(n)}</option>`).join("");
+  $("dialerLanding").innerHTML = landHtml;
 }
 
 function renderGroups() {
@@ -859,51 +893,46 @@ $("importTextForm").addEventListener("submit", async (e) => {
   }
 });
 
-// 节点列表：单节点诊断 & 链式代理（dialer-proxy）
-let dialerTargetNode = null;
-function openDialerDialog(nodeName) {
-  dialerTargetNode = nodeName;
-  $("ddTitle").textContent = L(`配置前置代理：${nodeName}`, `Upstream dialer-proxy: ${nodeName}`);
-  const cur = ((S && S.dialerProxies) || {})[nodeName] || "";
-  const groupOpts = [
-    ["默认地区", L("默认地区（策略组）", "Default region (group)")],
-    ["自动选择", L("自动选择（策略组）", "Auto fastest (group)")],
-  ];
-  if (isResearch()) groupOpts.push(["稳定线路", L("稳定线路（策略组）", "Stable line (group)")]);
-  for (const r of (S.regions || [])) groupOpts.push([r.name, `${dn(r.name)} (${L("分组", "group")})`]);
-  const nodeOpts = allNodes().filter((n) => n !== nodeName);
-  let html = `<option value="">${L("不使用前置代理（直连出站）", "None (direct outbound)")}</option>`;
-  html += `<optgroup label="${esc(L("策略组", "Policy groups"))}">` +
-    groupOpts.map(([val, label]) => `<option value="${esc(val)}"${val === cur ? " selected" : ""}>${esc(label)}</option>`).join("") +
-    `</optgroup>`;
-  html += `<optgroup label="${esc(L("单个节点", "Individual nodes"))}">` +
-    nodeOpts.map((n) => `<option value="${esc(n)}"${n === cur ? " selected" : ""}>${esc(n)}</option>`).join("") +
-    `</optgroup>`;
-  $("ddSelect").innerHTML = html;
-  $("dialerDialog").showModal();
-}
-$("ddCancel").addEventListener("click", () => $("dialerDialog").close());
+// 节点列表下方：链式代理（dialer-proxy）绑定与移除
 $("dialerForm").addEventListener("submit", async (e) => {
   e.preventDefault();
-  if (!dialerTargetNode) return;
-  $("ddSave").disabled = true;
+  const dialer = $("dialerUpstream").value.trim();
+  const node = $("dialerLanding").value.trim();
+  if (!dialer || !node) {
+    toast(L("请先分别选择前置代理和落地节点", "Please select both an upstream proxy and a landing node"), true);
+    return;
+  }
+  if (dialer === node) {
+    toast(L("前置代理与落地节点不能相同", "Upstream and landing nodes can't be the same"), true);
+    return;
+  }
+  $("dialerAddBtn").disabled = true;
   try {
-    const dialer = $("ddSelect").value;
-    S = await call("set_dialer_proxy", { node: dialerTargetNode, dialer });
-    $("dialerDialog").close();
+    S = await call("set_dialer_proxy", { node, dialer });
     render();
-    toast(dialer ? L(`已为「${dialerTargetNode}」绑定前置代理：${dialer}`, `Bound upstream “${dialer}” for “${dialerTargetNode}”`)
-      : L(`已清除「${dialerTargetNode}」的前置代理`, `Cleared upstream proxy for “${dialerTargetNode}”`));
+    toast(L(`已绑定链式代理：${dialer} → ${node}`, `Bound chained proxy: ${dialer} → ${node}`));
   } catch (_) {
   } finally {
-    $("ddSave").disabled = false;
+    $("dialerAddBtn").disabled = false;
+  }
+});
+$("dialerList").addEventListener("click", async (e) => {
+  const btn = e.target.closest("[data-unpair]");
+  if (!btn) return;
+  const node = btn.dataset.unpair;
+  btn.disabled = true;
+  try {
+    S = await call("set_dialer_proxy", { node, dialer: "" });
+    render();
+    toast(L(`已移除「${node}」的链式代理`, `Removed chained proxy for “${node}”`));
+  } catch (_) {
+    btn.disabled = false;
   }
 });
 $("nodesList").addEventListener("click", async (e) => {
   const btn = e.target.closest("[data-nop]");
   if (!btn) return;
   const op = btn.dataset.nop, node = btn.dataset.node;
-  if (op === "dialer") return openDialerDialog(node);
   if (op === "diag") {
     const box = $("nodeDiagBox");
     btn.disabled = true;

@@ -327,3 +327,9 @@ button.delay-dot:hover { filter: brightness(1.1); }
 .chain-badge { font-size: 11px; padding: 1px 6px; border-radius: 999px; background: rgba(99, 102, 241, 0.14); color: var(--accent, #6366f1); white-space: nowrap; flex-shrink: 0; }
 .diag-panel { margin: 8px 0 12px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border, rgba(128,128,128,0.25)); background: var(--card-bg, rgba(128,128,128,0.06)); }
 .diag-panel .logbox { margin-top: 8px; max-height: 220px; }
+.dialer-section { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border, rgba(128,128,128,0.25)); }
+.dialer-list { display: flex; flex-direction: column; gap: 6px; margin: 8px 0; }
+.dialer-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; border-radius: 8px; background: var(--chip, rgba(128,128,128,0.08)); font-size: 13px; }
+.dialer-chain { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dialer-form { align-items: center; gap: 8px; }
+.dialer-form select { flex: 1; min-width: 0; }

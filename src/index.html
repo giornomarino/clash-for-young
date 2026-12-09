@@ -243,6 +243,17 @@
       <div class="row actions"><button id="delayBtn" class="ghost" data-en="Test all node latencies">测试全部节点延迟</button><span id="delayMsg" class="muted small"></span></div>
       <div id="nodeDiagBox" class="diag-panel hidden"></div>
       <div id="nodesList"></div>
+      <div id="dialerSection" class="dialer-section">
+        <div class="field-title" data-en="Chained proxy (dialer-proxy)">链式代理（dialer-proxy）</div>
+        <p class="muted small" data-en="Route a landing node through an upstream proxy or policy group (Upstream → Landing). Preserved across subscription updates.">选择前置代理与落地节点，流量按「前置代理 → 落地节点」转发，订阅更新后持久保留。</p>
+        <div id="dialerList" class="dialer-list"></div>
+        <form id="dialerForm" class="row dialer-form">
+          <select id="dialerUpstream" aria-label="前置代理" data-en-title="Upstream proxy"></select>
+          <span class="muted small">→</span>
+          <select id="dialerLanding" aria-label="落地节点" data-en-title="Landing node"></select>
+          <button type="submit" id="dialerAddBtn" data-en="Bind">绑定</button>
+        </form>
+      </div>
     </details>
 
     <details class="card adv fold">
@@ -345,22 +356,6 @@
         <span class="spacer"></span>
         <button type="button" id="itCancel" class="ghost" data-en="Cancel">取消</button>
         <button type="submit" id="itSave" data-en="Import">导入</button>
-      </div>
-    </form>
-  </dialog>
-
-  <!-- 链式代理（dialer-proxy）配置对话框 -->
-  <dialog id="dialerDialog">
-    <form method="dialog" id="dialerForm">
-      <div class="field-title" id="ddTitle"></div>
-      <p class="muted small" data-en="Bind an upstream proxy node or policy group (dialer-proxy) for this landing node. Preserved across subscription updates.">为该落地节点绑定前置代理节点或策略组（写入 dialer-proxy），订阅更新后仍会持久保留。</p>
-      <label class="small muted"><span data-en="Upstream proxy / group">前置代理（节点或策略组）</span>
-        <select id="ddSelect"></select>
-      </label>
-      <div class="row actions">
-        <span class="spacer"></span>
-        <button type="button" id="ddCancel" class="ghost" data-en="Cancel">取消</button>
-        <button type="submit" id="ddSave" data-en="Save">保存</button>
       </div>
     </form>
   </dialog>
