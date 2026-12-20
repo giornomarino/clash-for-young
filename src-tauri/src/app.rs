@@ -170,12 +170,22 @@ impl AppState {
         });
         let path = self.core.config_path();
         let tmp = path.with_extension("yaml.tmp");
-        std::fs::write(&tmp, out.yaml).map_err(|e| tr!("无法写入配置：{e}", "Can't write the config file: {e}"))?;
+        let write_err = |e: std::io::Error| {
+            if cfg!(windows) {
+                tr!(
+                    "无法写入配置：{e}。如装有电脑管家或杀毒软件（如联想电脑管家、360、火绒、Windows 安全中心），可能拦截了文件写入，请将本软件加入白名单或暂时关闭实时防护。",
+                    "Can't write the config file: {e}. Antivirus or PC manager software (e.g. Lenovo PC Manager, 360, Huorong, Windows Security) may be blocking file writes; add this app to its allow list or temporarily disable real-time protection."
+                )
+            } else {
+                tr!("无法写入配置：{e}", "Can't write the config file: {e}")
+            }
+        };
+        std::fs::write(&tmp, out.yaml).map_err(write_err)?;
         if let Err(err) = self.core.validate_config(&tmp) {
             let _ = std::fs::remove_file(&tmp);
             return Err(err);
         }
-        std::fs::rename(&tmp, &path).map_err(|e| tr!("无法写入配置：{e}", "Can't write the config file: {e}"))?;
+        std::fs::rename(&tmp, &path).map_err(write_err)?;
         self.picker.set_plan(out.picks, crate::picker::classify(&parsed));
         Ok(out.fallbacks)
     }

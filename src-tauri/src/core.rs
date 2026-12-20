@@ -158,7 +158,10 @@ impl Core {
         let app = crate::edition::name();
         let bin = over.or_else(|| self.binary.clone()).ok_or_else(|| {
             if cfg!(windows) {
-                tr!("找不到代理内核文件 mihomo.exe。可能被杀毒软件删除了：请在杀毒软件里恢复它并加入白名单，或重新安装 {app}。", "Can't find the proxy core file mihomo.exe. Your antivirus may have removed it: restore it and add it to the allow list, or reinstall {app}.")
+                tr!(
+                    "找不到代理内核文件 mihomo.exe。可能被杀毒软件或电脑管家（如联想电脑管家、360、火绒、Windows 安全中心）删除或拦截：请在安全软件里恢复它并将 {app} 的安装目录加入白名单，或重新安装 {app}。",
+                    "Can't find the proxy core file mihomo.exe. Your antivirus or PC manager (e.g. Lenovo PC Manager, 360, Huorong, Windows Security) may have removed or blocked it: restore it and add the {app} install folder to the allow list, or reinstall {app}."
+                )
             } else {
                 tr!("找不到代理内核文件 mihomo，请重新安装 {app}。", "Can't find the proxy core file mihomo. Please reinstall {app}.")
             }
@@ -166,7 +169,16 @@ impl Core {
         // 上次软件被强制结束（崩溃、强制退出）时留下的内核还在运行：它占着端口和增强模式的路由，
         // 新内核的增强模式会启动失败、电脑断网。先把它关掉。
         self.kill_leftovers();
-        let log = File::create(self.log_path()).map_err(|e| tr!("无法创建内核日志：{e}", "Can't create the core log: {e}"))?;
+        let log = File::create(self.log_path()).map_err(|e| {
+            if cfg!(windows) {
+                tr!(
+                    "无法创建内核日志：{e}。如装有电脑管家或杀毒软件（如联想电脑管家、360、火绒、Windows 安全中心），请将 {app} 加入白名单或暂时关闭实时防护。",
+                    "Can't create the core log: {e}. If you use antivirus or a PC manager (e.g. Lenovo PC Manager, 360, Huorong, Windows Security), add {app} to its allow list or temporarily disable real-time protection."
+                )
+            } else {
+                tr!("无法创建内核日志：{e}", "Can't create the core log: {e}")
+            }
+        })?;
         let log2 = log.try_clone().map_err(|e| e.to_string())?;
         let mut cmd = Command::new(&bin);
         cmd.arg("-d")
@@ -180,7 +192,10 @@ impl Core {
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW：不弹黑色命令行窗口
         let child = cmd.spawn().map_err(|e| {
             if cfg!(windows) {
-                tr!("无法启动代理内核：{e}。如果装了杀毒软件，请把 {app} 的安装目录加入白名单。", "Can't start the proxy core: {e}. If you have antivirus software, add the {app} install folder to its allow list.")
+                tr!(
+                    "无法启动代理内核：{e}。如装有杀毒软件或电脑管家（如联想电脑管家、360、火绒、Windows 安全中心），请将 {app} 的安装目录和数据目录加入白名单，或暂时关闭实时防护。",
+                    "Can't start the proxy core: {e}. If you have antivirus or a PC manager (e.g. Lenovo PC Manager, 360, Huorong, Windows Security), add {app}'s install and data folders to its allow list or temporarily disable real-time protection."
+                )
             } else {
                 tr!("无法启动代理内核：{e}", "Can't start the proxy core: {e}")
             }

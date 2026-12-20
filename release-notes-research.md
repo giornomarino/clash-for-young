@@ -1,11 +1,9 @@
-## 修复增强模式（TUN）下 Google 搜索无法访问 · Fixed Google Search failing in Enhanced (TUN) mode
+## 优化设置界面与 Windows 安全软件提示 · Settings cleanup & Windows security software hints
 
 **中文**
-- 修复：增强模式（TUN）下系统默认 DNS 为路由器局域网地址（如 `192.168.0.1`）时，DNS 查询绕过虚拟网卡导致拿到污染 IP、无法使用 Google 搜索的问题。
-- 加固：TUN 模式启用严格路由（`strict-route: true`），防止局域网 DNS 绕过 `dns-hijack` 与 `fake-ip`。
-- 加固：全局启用域名嗅探（`sniffer`，开启 `override-destination: true`、`force-dns-mapping: true` 与 `parse-pure-ip: true`），兜底纠正裸 IP / 污染 IP 连接并让按域名分流规则在 TUN 模式下稳定生效。
+- 精简设置页面：移除设置中的「手机」导出配置选项。
+- 改进 Windows 报错提示与说明：在内核缺失、启动失败、写入配置/设置或创建日志失败时，明确提示可能是杀毒软件或电脑管家（如联想电脑管家、360、火绒、Windows 安全中心）拦截所致，并引导加入白名单或暂时关闭实时防护。
 
 **English**
-- Fixed: Google Search timing out in Enhanced (TUN) mode when the system DNS is a LAN router IP (e.g. `192.168.0.1`) that bypassed `utun` and returned poisoned IPs.
-- Improved: enabled `tun.strict-route: true` so LAN DNS queries no longer bypass `dns-hijack` and `fake-ip`.
-- Improved: enabled domain `sniffer` globally (`override-destination: true`, `force-dns-mapping: true`, `parse-pure-ip: true`) to recover from poisoned/raw-IP connections and keep domain-based site routing accurate in TUN mode.
+- Simplified Settings: removed the "Phone" config export section from Settings.
+- Improved Windows error hints and docs: added guidance when core files are missing, fail to start, or config/settings/log writes fail, noting that antivirus or PC manager software (e.g. Lenovo PC Manager, 360, Huorong, Windows Security) may be blocking access.

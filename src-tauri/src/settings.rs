@@ -168,11 +168,22 @@ pub fn load(dir: &Path) -> Settings {
 }
 
 pub fn save(dir: &Path, s: &Settings) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|e| crate::tr!("无法创建数据目录：{e}", "Can't create the data folder: {e}"))?;
+    let win_hint = if cfg!(windows) {
+        crate::tr!(
+            "。如装有电脑管家或杀毒软件（如联想电脑管家、360、火绒、Windows 安全中心），可能拦截了文件写入，请将本软件加入白名单或暂时关闭实时防护",
+            ". Antivirus or PC manager software (e.g. Lenovo PC Manager, 360, Huorong, Windows Security) may be blocking file writes; add this app to its allow list or temporarily disable real-time protection"
+        )
+    } else {
+        String::new()
+    };
+    std::fs::create_dir_all(dir)
+        .map_err(|e| crate::tr!("无法创建数据目录：{e}{win_hint}", "Can't create the data folder: {e}{win_hint}"))?;
     let text = serde_json::to_string_pretty(s).map_err(|e| e.to_string())?;
     let tmp = dir.join("settings.json.tmp");
-    std::fs::write(&tmp, text).map_err(|e| crate::tr!("无法保存设置：{e}", "Can't save settings: {e}"))?;
-    std::fs::rename(&tmp, settings_path(dir)).map_err(|e| crate::tr!("无法保存设置：{e}", "Can't save settings: {e}"))
+    std::fs::write(&tmp, text)
+        .map_err(|e| crate::tr!("无法保存设置：{e}{win_hint}", "Can't save settings: {e}{win_hint}"))?;
+    std::fs::rename(&tmp, settings_path(dir))
+        .map_err(|e| crate::tr!("无法保存设置：{e}{win_hint}", "Can't save settings: {e}{win_hint}"))
 }
 
 fn random_secret() -> String {
