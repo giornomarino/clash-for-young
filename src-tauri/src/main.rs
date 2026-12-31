@@ -4,6 +4,7 @@
 #[macro_use]
 mod i18n;
 mod edition;
+mod feedback;
 mod app;
 mod catrain;
 mod check;
@@ -131,6 +132,7 @@ fn main() {
             app::set_terminal_proxy,
             app::set_sub_update_hours,
             app::set_failover_enabled,
+            feedback::submit_feedback,
             netmedic::open_netmedic,
             netmedic::open_netmedic_download,
             netmedic::install_netmedic,

@@ -333,3 +333,26 @@ button.delay-dot:hover { filter: brightness(1.1); }
 .dialer-chain { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dialer-form { align-items: center; gap: 8px; }
 .dialer-form select { flex: 1; min-width: 0; }
+
+/* ───── 帮助与留言入口 ───── */
+button.linklike.inline-help { margin-left: 8px; text-decoration: none; }
+button.linklike.inline-help:hover { opacity: .8; }
+.error button.linklike.inline-help { color: inherit; font-weight: 600; }
+.help-section-title { font-weight: 600; font-size: 13px; margin: 12px 0 6px; color: var(--text); }
+.faq-list { display: flex; flex-direction: column; gap: 6px; }
+.faq-item {
+  border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+  background: var(--bg);
+}
+.faq-item summary { cursor: pointer; font-weight: 500; font-size: 13px; list-style: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.faq-item summary::-webkit-details-marker { display: none; }
+.faq-item summary::after { content: "▸"; color: var(--muted); transition: transform .15s; flex-shrink: 0; }
+.faq-item[open] summary::after { transform: rotate(90deg); }
+.faq-item p { margin: 8px 0 2px; line-height: 1.55; }
+.faq-item code { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12px; background: var(--chip); padding: 1px 5px; border-radius: 4px; word-break: break-all; }
+.fb-section { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border); }
+.fb-field-label { display: grid; gap: 4px; margin-top: 10px; }
+.fb-diag-row { margin-top: 10px; }
+.fb-status { margin-top: 10px; font-size: 12px; border-radius: 8px; padding: 8px 10px; }
+.fb-status.ok { background: var(--good-soft); color: var(--good); }
+.fb-status.bad { background: var(--err-bg); color: var(--slow); }

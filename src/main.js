@@ -186,9 +186,9 @@ function renderHome() {
   if (!problem) delayWarnOpen = false;
   $("delayWarn").classList.toggle("hidden", !(nodeFailed || (problem && delayWarnOpen)));
   if (nodeFailed) {
-    $("delayWarn").innerHTML = `${esc(delayWarnText())}<button type="button" class="linklike" data-action="switch-node">${L("切换节点", "Switch node")}</button>`;
+    $("delayWarn").innerHTML = `${esc(delayWarnText())}<button type="button" class="linklike" data-action="switch-node">${L("切换节点", "Switch node")}</button><button type="button" class="linklike inline-help" data-open-help="delay">${L("获取帮助", "Get help")}</button>`;
   } else if (problem) {
-    $("delayWarn").textContent = delayWarnText();
+    $("delayWarn").innerHTML = `${esc(delayWarnText())}<button type="button" class="linklike inline-help" data-open-help="delay">${L("获取帮助", "Get help")}</button>`;
   }
   const showStable = isResearch() && on && status && status.stable;
   $("stableText").classList.toggle("hidden", !showStable);
@@ -196,19 +196,23 @@ function renderHome() {
 
   const err = status?.error || S.error;
   $("homeError").classList.toggle("hidden", !err);
-  $("homeError").textContent = err || "";
+  $("homeError").innerHTML = err
+    ? `${esc(err)}<button type="button" class="linklike inline-help" data-open-help="home">${L("获取帮助", "Get help")}</button>`
+    : "";
+
+  const subWarns = (on && status?.subWarnings) || [];
+  updateHomeHelpContext({ err, nodeFailed, problem: problem && delayWarnOpen, subWarns });
 
   $("defaultSelect").innerHTML = targetOptions(S.defaultTarget, "default");
 
   const subs = S.subscriptions;
   $("subInfo").textContent = subsCount(subs.length, S.nodeCount);
-  const subWarns = (on && status?.subWarnings) || [];
   $("subHealthWarn").classList.toggle("hidden", !subWarns.length);
   $("subHealthWarn").innerHTML = subWarns.map((w) => {
     const msg = w.isUrl
       ? L(`订阅「${w.name}」已有 ${w.failed}/${w.total} 个节点失效（过半），请刷新订阅或重新导入订阅链接。`, `Subscription “${w.name}” has ${w.failed}/${w.total} unavailable nodes (over half). Please refresh or re-import the subscription link.`)
       : L(`订阅「${w.name}」已有 ${w.failed}/${w.total} 个节点失效（过半），请重新导入订阅文件或添加订阅链接。`, `Subscription “${w.name}” has ${w.failed}/${w.total} unavailable nodes (over half). Please re-import the subscription file or add a subscription link.`);
-    const ops = `${w.isUrl ? `<button type="button" class="ghost small-btn" data-sw="refresh" data-sid="${esc(w.id)}">${L("刷新订阅", "Refresh")}</button>` : ""}<button type="button" class="ghost small-btn" data-sw="reimport" data-sid="${esc(w.id)}">${L("重新导入", "Re-import")}</button>`;
+    const ops = `${w.isUrl ? `<button type="button" class="ghost small-btn" data-sw="refresh" data-sid="${esc(w.id)}">${L("刷新订阅", "Refresh")}</button>` : ""}<button type="button" class="ghost small-btn" data-sw="reimport" data-sid="${esc(w.id)}">${L("重新导入", "Re-import")}</button><button type="button" class="linklike inline-help" data-open-help="sub">${L("获取帮助", "Get help")}</button>`;
     return `<div class="sub-warn-row"><span>${esc(msg)}</span><span class="sub-warn-ops">${ops}</span></div>`;
   }).join("");
   $("homeSubs").innerHTML = subs.map((sub) => {
@@ -415,12 +419,21 @@ function renderNodes() {
           <div class="node-main"><span class="n" title="${esc(n)}">${esc(n)}</span>${via}</div>
           <div class="node-ops">
             <span class="${cls}" title="${esc(tip)}">${esc(txt)}</span>
-            <button type="button" class="ghost tiny-btn" data-nop="diag" data-node="${esc(n)}" title="${esc(L("单节点测速并抓取握手 debug 日志", "Test node and capture handshake debug logs"))}">${L("诊断", "Diag")}</button>
           </div>
         </div>`;
       }).join("")}</div></div>`)
     .join("");
+  renderNodeDiagSelect();
   renderDialers();
+}
+
+function renderNodeDiagSelect() {
+  const sel = $("nodeDiagSelect");
+  if (!sel) return;
+  const nodes = [...new Set(allNodeNames())];
+  const prev = sel.value;
+  sel.innerHTML = `<option value="">${L("选择要诊断的节点…", "Select a node to diagnose…")}</option>` +
+    nodes.map((n) => `<option value="${esc(n)}"${n === prev ? " selected" : ""}>${esc(n)}</option>`).join("");
 }
 
 function renderDialers() {
@@ -555,6 +568,7 @@ $("welcomeForm").addEventListener("submit", async (e) => {
   const url = $("welcomeUrl").value.trim();
   if (!url) return;
   $("welcomeBtn").disabled = true;
+  welcomeErrorContext = "";
   $("welcomeMsg").textContent = L("正在下载订阅…", "Downloading subscription…");
   try {
     S = await call("add_subscription", { url }, { quiet: true });
@@ -564,7 +578,8 @@ $("welcomeForm").addEventListener("submit", async (e) => {
     render();
     tick = 0; pollStatus();
   } catch (err) {
-    $("welcomeMsg").textContent = String(err);
+    welcomeErrorContext = String(err);
+    $("welcomeMsg").innerHTML = `${esc(welcomeErrorContext)}<button type="button" class="linklike inline-help" data-open-help="welcome">${L("获取帮助", "Get help")}</button>`;
   } finally {
     $("welcomeBtn").disabled = false;
   }
@@ -929,32 +944,34 @@ $("dialerList").addEventListener("click", async (e) => {
     btn.disabled = false;
   }
 });
-$("nodesList").addEventListener("click", async (e) => {
-  const btn = e.target.closest("[data-nop]");
-  if (!btn) return;
-  const op = btn.dataset.nop, node = btn.dataset.node;
-  if (op === "diag") {
-    const box = $("nodeDiagBox");
-    btn.disabled = true;
-    box.classList.remove("hidden");
-    box.innerHTML = `<div class="muted small">${esc(L(`正在诊断「${node}」并抓取内核 debug 日志…`, `Diagnosing “${node}” and capturing debug logs…`))}</div>`;
-    try {
-      const r = await call("diagnose_node_delay", { name: node }, { quiet: true });
-      delayDiag[node] = r;
-      if (r.delay != null) delays[node] = r.delay;
-      else delete delays[node];
-      renderNodes();
-      const statusHtml = r.delay != null
-        ? `<span class="${delayClass(r.delay)}"><b>${r.delay} ms</b> (${L("测速正常", "OK")})</span>`
-        : `<span class="delay-slow"><b>${esc(formatDelayKind(r.kind, r.message))}</b>${r.message ? ` — ${esc(r.message)}` : ""}</span>`;
-      const logsText = r.debugLogs && r.debugLogs.length ? r.debugLogs.join("\n") : L("（本次握手未捕获到 debug 日志）", "(no debug logs captured for this handshake)");
-      box.innerHTML = `<div class="sub-line"><div><b>${esc(node)}</b> · ${statusHtml}</div><button type="button" class="ghost tiny-btn" id="closeDiagBtn">✕</button></div><pre class="logbox">${esc(logsText)}</pre>`;
-      $("closeDiagBtn")?.addEventListener("click", () => box.classList.add("hidden"));
-    } catch (err) {
-      box.innerHTML = `<div class="error">${esc(err)}</div>`;
-    } finally {
-      btn.disabled = false;
-    }
+$("nodeDiagForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const node = $("nodeDiagSelect").value;
+  if (!node) {
+    toast(L("请先选择要诊断的节点", "Please select a node to diagnose"), true);
+    return;
+  }
+  const btn = $("nodeDiagBtn");
+  const box = $("nodeDiagBox");
+  btn.disabled = true;
+  box.classList.remove("hidden");
+  box.innerHTML = `<div class="muted small">${esc(L(`正在诊断「${node}」并抓取内核 debug 日志…`, `Diagnosing “${node}” and capturing debug logs…`))}</div>`;
+  try {
+    const r = await call("diagnose_node_delay", { name: node }, { quiet: true });
+    delayDiag[node] = r;
+    if (r.delay != null) delays[node] = r.delay;
+    else delete delays[node];
+    renderNodes();
+    const statusHtml = r.delay != null
+      ? `<span class="${delayClass(r.delay)}"><b>${r.delay} ms</b> (${L("测速正常", "OK")})</span>`
+      : `<span class="delay-slow"><b>${esc(formatDelayKind(r.kind, r.message))}</b>${r.message ? ` — ${esc(r.message)}` : ""}</span>`;
+    const logsText = r.debugLogs && r.debugLogs.length ? r.debugLogs.join("\n") : L("（本次握手未捕获到 debug 日志）", "(no debug logs captured for this handshake)");
+    box.innerHTML = `<div class="sub-line"><div><b>${esc(node)}</b> · ${statusHtml}</div><button type="button" class="ghost tiny-btn" id="closeDiagBtn">✕</button></div><pre class="logbox">${esc(logsText)}</pre>`;
+    $("closeDiagBtn")?.addEventListener("click", () => box.classList.add("hidden"));
+  } catch (err) {
+    box.innerHTML = `<div class="error">${esc(err)}</div>`;
+  } finally {
+    btn.disabled = false;
   }
 });
 
@@ -1476,6 +1493,101 @@ async function setLanguage(language) {
 }
 $("langSelect").addEventListener("change", (e) => setLanguage(e.target.value));
 $("welcomeLang").addEventListener("click", (e) => { const l = e.target.dataset.lang; if (l) setLanguage(l); });
+
+// ───────── 帮助与向开发者留言 ─────────
+let homeErrCtx = "";
+let delayErrCtx = "";
+let subWarnCtx = "";
+let welcomeErrorContext = "";
+let activeFeedbackContext = "";
+
+function updateHomeHelpContext({ err, nodeFailed, problem, subWarns }) {
+  homeErrCtx = err ? String(err) : "";
+  subWarnCtx = subWarns.length
+    ? subWarns.map((w) => `${w.name}: ${w.failed}/${w.total} failed`).join("; ")
+    : "";
+  delayErrCtx = (nodeFailed || problem) ? delayWarnText() : "";
+}
+
+function openHelpInSettings(source) {
+  $("fbStatus").className = "fb-status hidden";
+  $("fbStatus").textContent = "";
+  if (source === "home" && homeErrCtx) activeFeedbackContext = homeErrCtx;
+  else if (source === "delay" && delayErrCtx) activeFeedbackContext = delayErrCtx;
+  else if (source === "sub" && subWarnCtx) activeFeedbackContext = subWarnCtx;
+  else if (source === "welcome" && welcomeErrorContext) activeFeedbackContext = welcomeErrorContext;
+  else activeFeedbackContext = "";
+  show("settings");
+  render();
+  const box = $("helpBox");
+  box.open = true;
+  box.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-open-help]");
+  if (!btn) return;
+  openHelpInSettings(btn.dataset.openHelp || "settings");
+});
+
+let fbStatusTimer;
+let fbCountTimer;
+function showFbError(msg) {
+  const el = $("fbStatus");
+  el.className = "fb-status bad";
+  el.textContent = msg;
+  clearTimeout(fbStatusTimer);
+  fbStatusTimer = setTimeout(() => {
+    el.className = "fb-status hidden";
+    el.textContent = "";
+  }, 10000);
+}
+function showFeedbackCount(n) {
+  const el = $("fbSentCount");
+  if (!el) return;
+  el.textContent = n > 0 ? L(`（已发送 ${n} 次）`, ` (Sent ${n})`) : "";
+  clearTimeout(fbCountTimer);
+  fbCountTimer = setTimeout(() => { el.textContent = ""; }, 10000);
+}
+
+$("feedbackForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const contact = $("fbContact").value.trim();
+  const msg = $("fbMessage").value.trim();
+  const statusEl = $("fbStatus");
+  if (!contact) {
+    showFbError(L("请填写联系方式，方便开发者回复你。", "Please enter your contact info so the developer can reply."));
+    $("fbContact").focus();
+    return;
+  }
+  if (!msg) {
+    showFbError(L("请先填写问题描述或建议。", "Please enter your message first."));
+    $("fbMessage").focus();
+    return;
+  }
+  const btn = $("fbSubmitBtn");
+  btn.disabled = true;
+  clearTimeout(fbStatusTimer);
+  statusEl.className = "fb-status hidden";
+  try {
+    await call("submit_feedback", {
+      category: "feedback",
+      message: msg,
+      contact,
+      includeDiag: $("fbIncludeDiag").checked,
+      errorContext: activeFeedbackContext || null,
+    }, { quiet: true });
+    $("fbMessage").value = "";
+    const n = Number(localStorage.getItem("cfy_feedback_count") || 0) + 1;
+    localStorage.setItem("cfy_feedback_count", String(n));
+    showFeedbackCount(n);
+    toast(L("留言已发送，感谢反馈", "Feedback sent, thank you"));
+  } catch (err) {
+    showFbError(String(err));
+  } finally {
+    btn.disabled = false;
+  }
+});
 
 // ───────── 启动 ─────────
 (async () => {

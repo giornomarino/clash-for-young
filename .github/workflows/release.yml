@@ -43,16 +43,23 @@ jobs:
             gh release create "$TAG" --target "$GITHUB_SHA" --title "Clash for Young $TAG" --notes-file release-notes.md
           fi
       - name: 创建 Clash for Research 发布页
+        id: research
         if: env.RESEARCH_TOKEN != ''
         env:
           GH_TOKEN: ${{ secrets.RESEARCH_TOKEN }}
         run: |
           R=giornomarino/clash-for-research
+          if ! gh api "repos/$R" >/dev/null 2>&1; then
+            echo "::warning::RESEARCH_TOKEN 无效或已过期，本次跳过 Clash for Research 打包"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if gh release view "$TAG" --repo "$R" >/dev/null 2>&1; then
             echo "发布页 $TAG 已存在"
           else
             gh release create "$TAG" --repo "$R" --title "Clash for Research $TAG" --notes-file release-notes-research.md
           fi
+          echo "ok=true" >> "$GITHUB_OUTPUT"
       - name: 决定打包哪些软件
         id: m
         run: |
@@ -61,10 +68,10 @@ jobs:
           research_mac='{"platform":"macos-latest","target":"universal-apple-darwin","edition":"research","name":"Clash for Research","slug":"clash-for-research","repo":"clash-for-research","notes":"release-notes-research.md","icon":"src-tauri/icons-research/app-icon.png","icondir":"src-tauri/icons-research","args":"--config src-tauri/research.conf.json --target universal-apple-darwin"}'
           research_win='{"platform":"windows-latest","target":"x86_64-pc-windows-msvc","edition":"research","name":"Clash for Research","slug":"clash-for-research","repo":"clash-for-research","notes":"release-notes-research.md","icon":"src-tauri/icons-research/app-icon.png","icondir":"src-tauri/icons-research","args":"--config src-tauri/research.conf.json"}'
           list="$young_mac,$young_win"
-          if [ -n "$RESEARCH_TOKEN" ]; then
+          if [ "${{ steps.research.outputs.ok }}" = "true" ]; then
             list="$list,$research_mac,$research_win"
           else
-            echo "没有 RESEARCH_TOKEN，这次只打包 Clash for Young"
+            echo "RESEARCH_TOKEN 未配置或已过期，这次只打包 Clash for Young"
           fi
           echo "matrix={\"include\":[$list]}" >> "$GITHUB_OUTPUT"
 
@@ -140,6 +147,7 @@ jobs:
           GITHUB_TOKEN: ${{ matrix.edition == 'research' && secrets.RESEARCH_TOKEN || secrets.GITHUB_TOKEN }}
           # 给更新包签名的私钥（仓库 Settings → Secrets 里的 TAURI_SIGNING_PRIVATE_KEY）。
           # 软件里内置对应的公钥，只安装用这把私钥签过的更新包。两个软件用同一把。
+          CFY_FEEDBACK_URL: ${{ vars.CFY_FEEDBACK_URL || secrets.CFY_FEEDBACK_URL }}
           NETMEDIC_UPDATE_PUBLIC_KEY: ${{ vars.NETMEDIC_UPDATE_PUBLIC_KEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}

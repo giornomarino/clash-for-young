@@ -1,9 +1,9 @@
-## 优化设置界面与 Windows 安全软件提示 · Settings cleanup & Windows security software hints
+## 新增帮助与留言、优化节点诊断布局 · Help & Feedback and Node Diagnostics UI
 
 **中文**
-- 精简设置页面：移除设置中的「手机」导出配置选项。
-- 改进 Windows 报错提示与说明：在内核缺失、启动失败、写入配置/设置或创建日志失败时，明确提示可能是杀毒软件或电脑管家（如联想电脑管家、360、火绒、Windows 安全中心）拦截所致，并引导加入白名单或暂时关闭实时防护。
+- 新增「帮助与留言」：在「设置」中内置常见问题与直接向开发者留言入口（无需 GitHub 账号，自动脱敏基础环境信息）；在报错/警告提示旁新增「获取帮助」快捷跳转。
+- 优化节点列表：移除每个节点行的独立「诊断」按钮，改为「单节点诊断」子选项并置于「链式代理」上方，列表更简洁。
 
 **English**
-- Simplified Settings: removed the "Phone" config export section from Settings.
-- Improved Windows error hints and docs: added guidance when core files are missing, fail to start, or config/settings/log writes fail, noting that antivirus or PC manager software (e.g. Lenovo PC Manager, 360, Huorong, Windows Security) may be blocking access.
+- Added "Help & Feedback" in Settings with built-in FAQs and direct messaging to the developer (no GitHub account required, with sanitized basic environment info), plus an inline "Get help" shortcut on error/warning banners.
+- Cleaned up the Node list: replaced per-row Diagnose buttons with a dedicated "Node diagnostics" section above "Chained proxy".
